@@ -1,0 +1,115 @@
+package extract
+
+import "strings"
+
+// Result is what the provider needs from one page: which strategy recognised
+// the answer, the heading it matched, the answer text and whether Google marked
+// the block as complete.
+type Result struct {
+	Strategy string // primary | semantic | none
+	Heading  string
+	Answer   string
+	Complete bool
+}
+
+// Answer reads the answer from a parsed page, trying the same strategies in the
+// same order as the Node provider: the structured block first, then any heading
+// that looks like a response heading, and nothing at all if the page is still
+// thinking.
+func Answer(page *Node, selectors Selectors) Result {
+	if headings := matchingHeadings(FindAll(page, selectors.PrimaryHeading), selectors.HeadingPattern); len(headings) > 0 {
+		heading := headings[len(headings)-1]
+		return Result{
+			Strategy: "primary",
+			Heading:  squashed(heading.TextContent()),
+			Answer:   containerText(heading, selectors),
+			Complete: heading.Attrs[strings.ToLower(selectors.CompleteAttribute)] == selectors.CompleteValue,
+		}
+	}
+	var semantic []*Node
+	for _, selector := range selectors.SemanticHeadings {
+		semantic = append(semantic, FindAll(page, selector)...)
+	}
+	if headings := matchingHeadings(dedupe(semantic), selectors.HeadingPattern); len(headings) > 0 {
+		heading := headings[len(headings)-1]
+		answer := ""
+		if heading.Parent != nil {
+			answer = strings.TrimSpace(heading.Parent.TextContent())
+		}
+		return Result{Strategy: "semantic", Heading: squashed(heading.TextContent()), Answer: answer}
+	}
+	return Result{Strategy: "none"}
+}
+
+func containerText(heading *Node, selectors Selectors) string {
+	if heading.Parent == nil {
+		return ""
+	}
+	parts := []string{}
+	for _, node := range FindAll(heading.Parent, selectors.PrimaryContainer) {
+		if text := strings.TrimSpace(node.TextContent()); text != "" {
+			parts = append(parts, text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+// LatestResponse is the text fallback: the last answer heading and everything
+// under it up to the footer, exactly like extractLatestResponse on the Node side.
+func LatestResponse(pageText string, selectors Selectors) string {
+	lines := strings.Split(strings.ReplaceAll(pageText, "\r", ""), "\n")
+	start := -1
+	for index, line := range lines {
+		if selectors.HeadingPattern.MatchString(strings.TrimSpace(line)) {
+			start = index
+		}
+	}
+	if start < 0 {
+		return ""
+	}
+	end := len(lines)
+	for index := start + 1; index < len(lines); index++ {
+		if selectors.FooterPattern.MatchString(strings.TrimSpace(lines[index])) {
+			end = index
+			break
+		}
+	}
+	return strings.TrimSpace(strings.Join(lines[start+1:end], "\n"))
+}
+
+// Blocked reports whether the page is a captcha or an unusual-traffic warning.
+func Blocked(pageText string, selectors Selectors) bool {
+	return selectors.BlockedPattern.MatchString(pageText)
+}
+
+// Complete reports whether the answer block is finished, by the footer Google
+// appends to a ready answer.
+func Complete(pageText string, selectors Selectors) bool {
+	return selectors.FinalPattern.MatchString(pageText)
+}
+
+func matchingHeadings(nodes []*Node, pattern interface{ MatchString(string) bool }) []*Node {
+	matched := make([]*Node, 0, len(nodes))
+	for _, node := range nodes {
+		if pattern.MatchString(squashed(node.TextContent())) {
+			matched = append(matched, node)
+		}
+	}
+	return matched
+}
+
+func dedupe(nodes []*Node) []*Node {
+	seen := make(map[*Node]bool, len(nodes))
+	unique := make([]*Node, 0, len(nodes))
+	for _, node := range nodes {
+		if !seen[node] {
+			seen[node] = true
+			unique = append(unique, node)
+		}
+	}
+	return unique
+}
+
+func squashed(value string) string {
+	return strings.Join(strings.Fields(value), " ")
+}

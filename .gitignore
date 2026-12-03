@@ -12,3 +12,5 @@ runtime/node.zip
 runtime/node-*.zip
 runtime/node-*.tar.gz
 runtime/node-*.tar.xz
+dist/
+*.exe
