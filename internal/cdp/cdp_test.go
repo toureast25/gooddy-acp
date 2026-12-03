@@ -5,13 +5,14 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
 	"io"
 	"net"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"gooddy-acp/internal/jsonx"
 )
 
 const testGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -112,13 +113,12 @@ func TestCallMatchesTheResponseByIDAndEventsArrive(t *testing.T) {
 			if err != nil || opcode == 0x8 {
 				return
 			}
-			var request struct {
-				ID        int64  `json:"id"`
-				Method    string `json:"method"`
-				SessionID string `json:"sessionId"`
+			request, err := jsonx.Parse(payload)
+			if err != nil {
+				return
 			}
-			_ = json.Unmarshal(payload, &request)
-			response := `{"id":` + strconv.FormatInt(request.ID, 10) + `,"result":{"result":{"type":"number","value":42}}}`
+			id := jsonx.Int(jsonx.Field(request, "id"))
+			response := `{"id":` + strconv.FormatInt(id, 10) + `,"result":{"result":{"type":"number","value":42}}}`
 			if err := writeFrame(conn, 0x1, []byte(response)); err != nil {
 				return
 			}
@@ -132,17 +132,13 @@ func TestCallMatchesTheResponseByIDAndEventsArrive(t *testing.T) {
 	}
 	defer client.Close()
 
-	var evaluation struct {
-		Result struct {
-			Type  string  `json:"type"`
-			Value float64 `json:"value"`
-		} `json:"result"`
-	}
-	if err := client.CallInto("Runtime.evaluate", map[string]any{"expression": "6*7"}, &evaluation); err != nil {
+	result, err := client.Call("Runtime.evaluate", map[string]any{"expression": "6*7"})
+	if err != nil {
 		t.Fatalf("call: %v", err)
 	}
-	if evaluation.Result.Value != 42 {
-		t.Fatalf("value = %v, want 42", evaluation.Result.Value)
+	value := jsonx.Number(jsonx.Field(jsonx.Field(result, "result"), "value"))
+	if value != 42 {
+		t.Fatalf("value = %v, want 42", value)
 	}
 
 	select {
@@ -162,11 +158,12 @@ func TestProtocolErrorBecomesAnError(t *testing.T) {
 		if err != nil {
 			return
 		}
-		var request struct {
-			ID int64 `json:"id"`
+		request, err := jsonx.Parse(payload)
+		if err != nil {
+			return
 		}
-		_ = json.Unmarshal(payload, &request)
-		_ = writeFrame(conn, 0x1, []byte(`{"id":`+strconv.FormatInt(request.ID, 10)+`,"error":{"code":-32000,"message":"no such target"}}`))
+		id := jsonx.Int(jsonx.Field(request, "id"))
+		_ = writeFrame(conn, 0x1, []byte(`{"id":`+strconv.FormatInt(id, 10)+`,"error":{"code":-32000,"message":"no such target"}}`))
 	})
 	defer stop()
 

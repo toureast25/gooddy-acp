@@ -3,7 +3,6 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"runtime"
@@ -13,6 +12,7 @@ import (
 	"gooddy-acp/internal/cdp"
 	"gooddy-acp/internal/chrome"
 	"gooddy-acp/internal/extract"
+	"gooddy-acp/internal/jsonx"
 )
 
 const version = "0.1.0-go"
@@ -77,51 +77,41 @@ func runCDP(args []string) {
 	}
 	defer client.Close()
 
-	var browser struct {
-		Product         string `json:"product"`
-		ProtocolVersion string `json:"protocolVersion"`
-		UserAgent       string `json:"userAgent"`
-	}
-	if err := client.CallInto("Browser.getVersion", nil, &browser); err != nil {
+	version, err := client.Call("Browser.getVersion", nil)
+	if err != nil {
 		fail(err)
 	}
-	fmt.Printf("browser: %s (protocol %s)\n", browser.Product, browser.ProtocolVersion)
+	fmt.Printf("browser: %s (protocol %s)\n",
+		jsonx.String(jsonx.Field(version, "product")),
+		jsonx.String(jsonx.Field(version, "protocolVersion")))
 
-	var created struct {
-		TargetID string `json:"targetId"`
-	}
-	if err := client.CallInto("Target.createTarget", map[string]any{"url": "about:blank"}, &created); err != nil {
+	created, err := client.Call("Target.createTarget", map[string]any{"url": "about:blank"})
+	if err != nil {
 		fail(err)
 	}
+	targetID := jsonx.String(jsonx.Field(created, "targetId"))
 	defer func() {
-		_, _ = client.Call("Target.closeTarget", map[string]any{"targetId": created.TargetID})
+		_, _ = client.Call("Target.closeTarget", map[string]any{"targetId": targetID})
 	}()
 
-	var attached struct {
-		SessionID string `json:"sessionId"`
-	}
-	if err := client.CallInto("Target.attachToTarget", map[string]any{"targetId": created.TargetID, "flatten": true}, &attached); err != nil {
+	attached, err := client.Call("Target.attachToTarget", map[string]any{"targetId": targetID, "flatten": true})
+	if err != nil {
 		fail(err)
 	}
-	fmt.Printf("target: %s (session %s)\n", created.TargetID, attached.SessionID)
+	sessionID := jsonx.String(jsonx.Field(attached, "sessionId"))
+	fmt.Printf("target: %s (session %s)\n", targetID, sessionID)
 
-	result, err := client.CallSession(attached.SessionID, "Runtime.evaluate", map[string]any{
+	result, err := client.CallSession(sessionID, "Runtime.evaluate", map[string]any{
 		"expression":    "6*7",
 		"returnByValue": true,
 	})
 	if err != nil {
 		fail(err)
 	}
-	var evaluation struct {
-		Result struct {
-			Type  string  `json:"type"`
-			Value float64 `json:"value"`
-		} `json:"result"`
-	}
-	if err := json.Unmarshal(result, &evaluation); err != nil {
-		fail(err)
-	}
-	fmt.Printf("runtime: 6*7 = %v (%s)\n", evaluation.Result.Value, evaluation.Result.Type)
+	evaluation := jsonx.Field(result, "result")
+	fmt.Printf("runtime: 6*7 = %v (%s)\n",
+		jsonx.Field(evaluation, "value"),
+		jsonx.String(jsonx.Field(evaluation, "type")))
 }
 
 func fail(err error) {

@@ -20,13 +20,13 @@ type Selectors struct {
 
 var (
 	responseHeadings = []string{"Ответ в режиме ИИ", "Ответ ИИ", "AI Mode response", "AI response"}
-	footerTexts = []string{
+	footerTexts      = []string{
 		"ИИ может ошибаться", "Перейти к предыдущему запросу", "Ответ от режима ИИ готов",
 		"Попробовать без персонализации", "Ваш файл", "Доступно только вам",
 		"AI can make mistakes", "Go to previous query", "AI Mode response is ready",
 		"Try without personalization", "Your file", "Only you can see this",
 	}
-	finalTexts = []string{"Ответ от режима ИИ готов", "AI Mode response is ready"}
+	finalTexts   = []string{"Ответ от режима ИИ готов", "AI Mode response is ready"}
 	blockedTexts = []string{
 		"unusual traffic", "система обнаружила необычный трафик", "captcha",
 		"подтвердите, что вы не робот",
