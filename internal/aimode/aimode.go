@@ -6,6 +6,7 @@
 package aimode
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -242,7 +243,7 @@ func valueOr(value, fallback string) string {
 	return value
 }
 
-func (b *Browser) waitForInput() (Snapshot, error) {
+func (b *Browser) waitForInput(ctx context.Context) (Snapshot, error) {
 	deadline := time.Now().Add(b.config.InputTimeout)
 	var last Snapshot
 	for time.Now().Before(deadline) {
@@ -265,10 +266,32 @@ func (b *Browser) waitForInput() (Snapshot, error) {
 				return snapshot, nil
 			}
 		}
-		time.Sleep(150 * time.Millisecond)
+		if !sleepContext(ctx, 150*time.Millisecond) {
+			return last, ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return last, err
 	}
 	return last, fmt.Errorf("%w: url=%s title=%q signIn=%t text=%q", ErrNoInput,
 		valueOr(last.URL, b.config.URL), last.Title, last.SignIn, preview(last.Text, 300))
+}
+
+// sleepContext waits for the duration unless the context ends first. It
+// reports whether the sleep completed.
+func sleepContext(ctx context.Context, duration time.Duration) bool {
+	if ctx == nil {
+		time.Sleep(duration)
+		return true
+	}
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func looksLikeRegularSearch(text string) bool {
@@ -370,13 +393,22 @@ func (b *Browser) accepted(snapshot, before Snapshot, baseline, prompt string) b
 // Ask types one prompt, submits it and waits for the answer. onChunk, when set,
 // receives growing answer prefixes.
 func (b *Browser) Ask(prompt string, onChunk func(string)) (Result, error) {
+	return b.AskContext(context.Background(), prompt, onChunk)
+}
+
+// AskContext is Ask with cancellation: when ctx ends the polling stops and the
+// context error is returned.
+func (b *Browser) AskContext(ctx context.Context, prompt string, onChunk func(string)) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	if b.config.MaxPromptChars > 0 && utf8.RuneCountInString(prompt) > b.config.MaxPromptChars {
 		return Result{}, fmt.Errorf("prompt is longer than the configured %d-character limit", b.config.MaxPromptChars)
 	}
 	if strings.TrimSpace(prompt) == "" {
 		return Result{}, errors.New("prompt is empty")
 	}
-	if _, err := b.waitForInput(); err != nil {
+	if _, err := b.waitForInput(ctx); err != nil {
 		return Result{}, err
 	}
 	before, err := b.Snapshot()
@@ -393,7 +425,9 @@ func (b *Browser) Ask(prompt string, onChunk func(string)) (Result, error) {
 	if _, err := b.client.CallSession(b.sessionID, "Input.insertText", map[string]any{"text": prompt}); err != nil {
 		return Result{}, err
 	}
-	time.Sleep(150 * time.Millisecond)
+	if !sleepContext(ctx, 150*time.Millisecond) {
+		return Result{}, ctx.Err()
+	}
 	typed, snapshotErr := b.Snapshot()
 	if snapshotErr != nil || !strings.Contains(normalizeSpace(typed.InputValue), normalizeSpace(prompt)) {
 		literal, encodeErr := jsonx.Encode(prompt)
@@ -412,7 +446,9 @@ func (b *Browser) Ask(prompt string, onChunk func(string)) (Result, error) {
 			sent = true
 			break
 		}
-		time.Sleep(50 * time.Millisecond)
+		if !sleepContext(ctx, 50*time.Millisecond) {
+			return Result{}, ctx.Err()
+		}
 	}
 	if !sent {
 		if err := b.pressEnter(); err != nil {
@@ -425,7 +461,9 @@ func (b *Browser) Ask(prompt string, onChunk func(string)) (Result, error) {
 	retries := 0
 	submitDeadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(submitDeadline) {
-		time.Sleep(200 * time.Millisecond)
+		if !sleepContext(ctx, 200*time.Millisecond) {
+			return Result{}, ctx.Err()
+		}
 		snapshot, err := b.Snapshot()
 		if err != nil {
 			continue
@@ -466,7 +504,9 @@ func (b *Browser) Ask(prompt string, onChunk func(string)) (Result, error) {
 	streamed := ""
 	var last Snapshot
 	for time.Now().Before(deadline) {
-		time.Sleep(b.config.PollInterval)
+		if !sleepContext(ctx, b.config.PollInterval) {
+			return Result{}, ctx.Err()
+		}
 		snapshot, err := b.Snapshot()
 		if err != nil {
 			continue

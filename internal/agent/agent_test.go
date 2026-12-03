@@ -1,0 +1,437 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"gooddy-acp/internal/acp"
+	"gooddy-acp/internal/aimode"
+	"gooddy-acp/internal/jsonx"
+)
+
+type fakeDriver struct {
+	prompts  []string
+	answer   string
+	onChunk  []string
+	waitCtx  bool
+	closed   bool
+	closeMu  sync.Mutex
+	blocked  chan struct{}
+	finished chan struct{}
+}
+
+func (d *fakeDriver) Prompt(ctx context.Context, prompt string, onChunk func(string)) (aimode.Result, error) {
+	d.prompts = append(d.prompts, prompt)
+	if d.waitCtx {
+		<-ctx.Done()
+		return aimode.Result{}, ctx.Err()
+	}
+	for _, chunk := range d.onChunk {
+		onChunk(chunk)
+	}
+	if d.finished != nil {
+		close(d.finished)
+	}
+	return aimode.Result{Answer: d.answer, Strategy: "primary", Complete: true}, nil
+}
+
+func (d *fakeDriver) Close() error {
+	d.closeMu.Lock()
+	defer d.closeMu.Unlock()
+	d.closed = true
+	return nil
+}
+
+type fakeFactory struct {
+	mu      sync.Mutex
+	drivers []*fakeDriver
+	created int
+	driver  *fakeDriver
+	err     error
+}
+
+func (f *fakeFactory) New(ctx context.Context) (Driver, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return nil, f.err
+	}
+	f.created++
+	driver := f.driver
+	if driver == nil {
+		driver = &fakeDriver{answer: "OK"}
+	}
+	f.drivers = append(f.drivers, driver)
+	return driver, nil
+}
+
+type capture struct {
+	peer   *acp.Peer
+	buffer *bytes.Buffer
+}
+
+func newCapture(t *testing.T) *capture {
+	t.Helper()
+	buffer := &bytes.Buffer{}
+	peer := acp.NewPeer(strings.NewReader(""), buffer, acp.Handler{})
+	return &capture{peer: peer, buffer: buffer}
+}
+
+func (c *capture) notifications(t *testing.T) []map[string]any {
+	t.Helper()
+	lines := strings.Split(strings.TrimSpace(c.buffer.String()), "\n")
+	result := make([]map[string]any, 0, len(lines))
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		decoded, err := jsonx.Parse([]byte(line))
+		if err != nil {
+			t.Fatalf("notification is not JSON: %v", err)
+		}
+		object, err := jsonx.Object(decoded)
+		if err != nil {
+			t.Fatalf("notification is not an object: %v", err)
+		}
+		result = append(result, object)
+	}
+	return result
+}
+
+func newAgent(t *testing.T, factory DriverFactory) (*Agent, *capture) {
+	t.Helper()
+	agent := New(Config{Version: "test", MaxPromptChars: 8192, CompactEnabled: true, IdleClose: time.Minute}, factory)
+	capture := newCapture(t)
+	agent.SetPeer(capture.peer)
+	return agent, capture
+}
+
+func newSession(t *testing.T, agent *Agent) string {
+	t.Helper()
+	response, err := agent.Request(context.Background(), "session/new", map[string]any{"cwd": t.TempDir(), "mcpServers": []any{}})
+	if err != nil {
+		t.Fatalf("session/new: %v", err)
+	}
+	sessionID := jsonx.String(jsonx.Field(response, "sessionId"))
+	if !strings.HasPrefix(sessionID, "gooddy_") {
+		t.Fatalf("session id = %q", sessionID)
+	}
+	return sessionID
+}
+
+func TestInitializeAdvertisesTheProvider(t *testing.T) {
+	agent, _ := newAgent(t, &fakeFactory{})
+	response, err := agent.Request(context.Background(), "initialize", map[string]any{"protocolVersion": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, _ := jsonx.Object(jsonx.Field(response, "agentInfo"))
+	if jsonx.String(info["name"]) != "gooddy-acp" {
+		t.Fatalf("agentInfo = %v", info)
+	}
+	capabilities, _ := jsonx.Object(jsonx.Field(response, "agentCapabilities"))
+	prompt, _ := jsonx.Object(capabilities["promptCapabilities"])
+	if !jsonx.Bool(prompt["image"]) || jsonx.Bool(prompt["audio"]) {
+		t.Fatalf("promptCapabilities = %v", capabilities["promptCapabilities"])
+	}
+	if capabilities["loadSession"] != true {
+		t.Fatalf("loadSession = %v", capabilities["loadSession"])
+	}
+}
+
+func TestSessionNewMatchesTheNodeShape(t *testing.T) {
+	agent, _ := newAgent(t, &fakeFactory{})
+	response, err := agent.Request(context.Background(), "session/new", map[string]any{"cwd": "C:/work"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	modes, _ := jsonx.Object(jsonx.Field(response, "modes"))
+	if jsonx.String(modes["currentModeId"]) != "agent" {
+		t.Fatalf("currentModeId = %v", modes["currentModeId"])
+	}
+	available, err := jsonx.Object(modes["availableModes"].([]any)[0])
+	if err != nil || jsonx.String(available["id"]) != "agent" {
+		t.Fatalf("availableModes = %v", modes["availableModes"])
+	}
+	options, ok := jsonx.Field(response, "configOptions").([]any)
+	if !ok || len(options) != 2 {
+		t.Fatalf("configOptions = %v", response)
+	}
+}
+
+func TestAvailableCommandsNotificationFollowsSessionNew(t *testing.T) {
+	agent, capture := newAgent(t, &fakeFactory{})
+	sessionID := newSession(t, agent)
+	response, _ := agent.Request(context.Background(), "session/load", map[string]any{"sessionId": sessionID})
+	agent.Sent("session/new", map[string]any{}, response)
+	notifications := capture.notifications(t)
+	if len(notifications) != 1 {
+		t.Fatalf("notifications = %v", notifications)
+	}
+	update, _ := jsonx.Object(jsonx.Field(notifications[0], "params"))
+	body, _ := jsonx.Object(update["update"])
+	commands := body["availableCommands"].([]any)
+	names := make([]string, 0, len(commands))
+	for _, command := range commands {
+		commandObject, _ := jsonx.Object(command)
+		names = append(names, jsonx.String(commandObject["name"]))
+	}
+	if strings.Join(names, ",") != "sessions,compact" {
+		t.Fatalf("commands = %v", names)
+	}
+}
+
+func TestPromptStreamsChunksAndReturnsEndTurn(t *testing.T) {
+	driver := &fakeDriver{answer: "OK", onChunk: []string{"O", "K"}}
+	agent, capture := newAgent(t, &fakeFactory{driver: driver})
+	sessionID := newSession(t, agent)
+	result, err := agent.Request(context.Background(), "session/prompt", map[string]any{
+		"sessionId": sessionID,
+		"prompt":    []any{map[string]any{"type": "text", "text": "Reply with OK"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jsonx.String(jsonx.Field(result, "stopReason")) != "end_turn" {
+		t.Fatalf("result = %v", result)
+	}
+	if len(driver.prompts) != 1 || driver.prompts[0] != "Reply with OK" {
+		t.Fatalf("prompts = %v", driver.prompts)
+	}
+	var streamed strings.Builder
+	for _, notification := range capture.notifications(t) {
+		params, _ := jsonx.Object(jsonx.Field(notification, "params"))
+		update, _ := jsonx.Object(params["update"])
+		if jsonx.String(update["sessionUpdate"]) != "agent_message_chunk" {
+			continue
+		}
+		content, _ := jsonx.Object(update["content"])
+		streamed.WriteString(jsonx.String(content["text"]))
+	}
+	if streamed.String() != "OK" {
+		t.Fatalf("streamed = %q", streamed.String())
+	}
+}
+
+func TestTurnContextIsStrippedBeforeSending(t *testing.T) {
+	driver := &fakeDriver{answer: "fine"}
+	agent, _ := newAgent(t, &fakeFactory{driver: driver})
+	sessionID := newSession(t, agent)
+	text := "Hello\n<turn_context>secret context</turn_context>\nWorld"
+	if _, err := agent.Request(context.Background(), "session/prompt", map[string]any{
+		"sessionId": sessionID, "prompt": text,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if driver.prompts[0] != "Hello\n\nWorld" && driver.prompts[0] != "Hello\nWorld" {
+		t.Fatalf("prompt = %q", driver.prompts[0])
+	}
+}
+
+func TestEmptyPromptIsRejected(t *testing.T) {
+	agent, _ := newAgent(t, &fakeFactory{})
+	sessionID := newSession(t, agent)
+	_, err := agent.Request(context.Background(), "session/prompt", map[string]any{"sessionId": sessionID, "prompt": []any{}})
+	rpcError, ok := err.(*acp.Error)
+	if !ok || rpcError.Code != -32602 {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestLongPromptIsRejected(t *testing.T) {
+	agent, _ := newAgent(t, &fakeFactory{})
+	sessionID := newSession(t, agent)
+	_, err := agent.Request(context.Background(), "session/prompt", map[string]any{
+		"sessionId": sessionID, "prompt": strings.Repeat("x", 9000),
+	})
+	rpcError, ok := err.(*acp.Error)
+	if !ok || rpcError.Code != -32602 || !strings.Contains(rpcError.Message, "8192") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestCancelStopsTheRunningPrompt(t *testing.T) {
+	driver := &fakeDriver{waitCtx: true}
+	agent, _ := newAgent(t, &fakeFactory{driver: driver})
+	sessionID := newSession(t, agent)
+
+	done := make(chan any, 1)
+	go func() {
+		result, err := agent.Request(context.Background(), "session/prompt", map[string]any{
+			"sessionId": sessionID, "prompt": "wait forever",
+		})
+		if err != nil {
+			done <- err
+			return
+		}
+		done <- result
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		agent.mu.Lock()
+		active := agent.sessions[sessionID].active
+		agent.mu.Unlock()
+		if active {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	agent.Notification(context.Background(), "session/cancel", map[string]any{"sessionId": sessionID})
+
+	select {
+	case answer := <-done:
+		if jsonx.String(jsonx.Field(answer, "stopReason")) != "cancelled" {
+			t.Fatalf("result = %v", answer)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("prompt did not stop after session/cancel")
+	}
+}
+
+func TestSecondPromptWhileActiveIsRejected(t *testing.T) {
+	driver := &fakeDriver{waitCtx: true}
+	agent, _ := newAgent(t, &fakeFactory{driver: driver})
+	sessionID := newSession(t, agent)
+
+	go func() {
+		_, _ = agent.Request(context.Background(), "session/prompt", map[string]any{"sessionId": sessionID, "prompt": "one"})
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		agent.mu.Lock()
+		active := agent.sessions[sessionID].active
+		agent.mu.Unlock()
+		if active {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	_, err := agent.Request(context.Background(), "session/prompt", map[string]any{"sessionId": sessionID, "prompt": "two"})
+	rpcError, ok := err.(*acp.Error)
+	if !ok || rpcError.Code != -32603 {
+		t.Fatalf("err = %v", err)
+	}
+	agent.Notification(context.Background(), "session/cancel", map[string]any{"sessionId": sessionID})
+}
+
+func TestUnknownSessionUsesTheDocumentedCode(t *testing.T) {
+	agent, _ := newAgent(t, &fakeFactory{})
+	_, err := agent.Request(context.Background(), "session/prompt", map[string]any{"sessionId": "gooddy_missing", "prompt": "hi"})
+	rpcError, ok := err.(*acp.Error)
+	if !ok || rpcError.Code != -32002 {
+		t.Fatalf("err = %v", err)
+	}
+	data, _ := jsonx.Object(rpcError.Data)
+	if jsonx.String(data["sessionId"]) != "gooddy_missing" {
+		t.Fatalf("data = %v", rpcError.Data)
+	}
+}
+
+func TestSetModeNotifiesAndReturnsNull(t *testing.T) {
+	agent, capture := newAgent(t, &fakeFactory{})
+	sessionID := newSession(t, agent)
+	result, err := agent.Request(context.Background(), "session/set_mode", map[string]any{"sessionId": sessionID, "modeId": "plan"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result != nil {
+		t.Fatalf("set_mode result = %v, want null", result)
+	}
+	notifications := capture.notifications(t)
+	if len(notifications) != 2 {
+		t.Fatalf("notifications = %v", notifications)
+	}
+	kinds := make([]string, 0, 2)
+	for _, notification := range notifications {
+		params, _ := jsonx.Object(jsonx.Field(notification, "params"))
+		update, _ := jsonx.Object(params["update"])
+		kinds = append(kinds, jsonx.String(update["sessionUpdate"]))
+	}
+	if kinds[0] != "current_mode_update" || kinds[1] != "config_option_update" {
+		t.Fatalf("updates = %v", kinds)
+	}
+}
+
+func TestSetConfigOptionUpdatesTheMode(t *testing.T) {
+	agent, _ := newAgent(t, &fakeFactory{})
+	sessionID := newSession(t, agent)
+	response, err := agent.Request(context.Background(), "session/set_config_option", map[string]any{
+		"sessionId": sessionID, "configId": "mode", "value": "ask",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := jsonx.Field(response, "configOptions").([]any)
+	modeOption, _ := jsonx.Object(options[1])
+	if jsonx.String(modeOption["currentValue"]) != "ask" {
+		t.Fatalf("configOptions = %v", response)
+	}
+}
+
+func TestUnknownMethodsAndModesFail(t *testing.T) {
+	agent, _ := newAgent(t, &fakeFactory{})
+	sessionID := newSession(t, agent)
+	if _, err := agent.Request(context.Background(), "session/set_mode", map[string]any{"sessionId": sessionID, "modeId": "other"}); err == nil {
+		t.Fatal("unknown mode was accepted")
+	}
+	_, err := agent.Request(context.Background(), "session/unknown", map[string]any{})
+	rpcError, ok := err.(*acp.Error)
+	if !ok || rpcError.Code != -32601 {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestCloseSessionClosesTheDriverAndForgetsIt(t *testing.T) {
+	driver := &fakeDriver{answer: "OK"}
+	agent, _ := newAgent(t, &fakeFactory{driver: driver})
+	sessionID := newSession(t, agent)
+	if _, err := agent.Request(context.Background(), "session/prompt", map[string]any{"sessionId": sessionID, "prompt": "hi"}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := agent.Request(context.Background(), "session/close", map[string]any{"sessionId": sessionID})
+	if err != nil || result == nil {
+		t.Fatalf("close = %v, %v", result, err)
+	}
+	if _, err := agent.Request(context.Background(), "session/prompt", map[string]any{"sessionId": sessionID, "prompt": "hi"}); err == nil {
+		t.Fatal("closed session was still accepted")
+	}
+	driver.closeMu.Lock()
+	defer driver.closeMu.Unlock()
+	if !driver.closed {
+		t.Fatal("driver was not closed")
+	}
+}
+
+func TestBrowserErrorsBecomeRpcErrors(t *testing.T) {
+	agent, _ := newAgent(t, &fakeFactory{err: errors.New("Chrome did not open the DevTools port")})
+	sessionID := newSession(t, agent)
+	_, err := agent.Request(context.Background(), "session/prompt", map[string]any{"sessionId": sessionID, "prompt": "hi"})
+	rpcError, ok := err.(*acp.Error)
+	if !ok || rpcError.Code != -32603 || !strings.Contains(rpcError.Message, "DevTools port") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestLoadReusesAnExistingSession(t *testing.T) {
+	agent, _ := newAgent(t, &fakeFactory{})
+	sessionID := newSession(t, agent)
+	response, err := agent.Request(context.Background(), "session/load", map[string]any{"sessionId": sessionID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jsonx.String(jsonx.Field(response, "sessionId")) != sessionID {
+		t.Fatalf("loaded id = %v", response)
+	}
+	agent.mu.Lock()
+	count := len(agent.sessions)
+	agent.mu.Unlock()
+	if count != 1 {
+		t.Fatalf("sessions = %d", count)
+	}
+}

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"runtime"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"gooddy-acp/internal/acp"
+	"gooddy-acp/internal/agent"
 	"gooddy-acp/internal/aimode"
 	"gooddy-acp/internal/cdp"
 	"gooddy-acp/internal/chrome"
@@ -21,12 +24,14 @@ const version = "0.1.0-go"
 
 func main() {
 	if len(os.Args) < 2 {
-		usage()
-		os.Exit(2)
+		runACP()
+		return
 	}
 	switch os.Args[1] {
 	case "version":
 		fmt.Printf("gooddy %s (%s)\n", version, runtime.Version())
+	case "acp":
+		runACP()
 	case "extract":
 		runExtract(os.Args[2:])
 	case "cdp":
@@ -42,6 +47,34 @@ func main() {
 	default:
 		usage()
 		os.Exit(2)
+	}
+}
+
+// runACP serves the provider over stdin/stdout, the way Coddy starts it. JSON
+// and only JSON goes to stdout; diagnostics stay on stderr.
+func runACP() {
+	factory := agent.NewLiveFactory(chrome.Port(), aimode.DefaultConfig())
+	instance := agent.New(agent.DefaultConfig(), factory)
+	peer := acp.NewPeer(os.Stdin, os.Stdout, instance.Handler())
+	instance.SetPeer(peer)
+
+	runErr := peer.Run(context.Background())
+
+	// The client is gone; a browser tab must not keep the process alive. Node
+	// gives cleanup three seconds for the same reason.
+	done := make(chan struct{})
+	go func() {
+		peer.Close()
+		instance.Dispose()
+		_ = factory.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+	}
+	if runErr != nil {
+		fmt.Fprintln(os.Stderr, "gooddy:", runErr)
 	}
 }
 
@@ -240,5 +273,5 @@ func fail(err error) {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: gooddy <version|chrome|extract <file.html>|cdp [port]|ask [--port=N] [--url=URL] [--timeout=2m] [--poll=500ms] <prompt>>")
+	fmt.Fprintln(os.Stderr, "usage: gooddy [acp] | version | chrome | extract <file.html> | cdp [port] | ask [--port=N] [--url=URL] [--timeout=2m] [--poll=500ms] <prompt>")
 }
