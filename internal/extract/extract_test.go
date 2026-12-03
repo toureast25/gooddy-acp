@@ -31,7 +31,7 @@ func TestPrimaryExtractionOnRealMarkup(t *testing.T) {
 	if !strings.Contains(result.Heading, "Ответ в режиме ИИ") {
 		t.Fatalf("heading = %q", result.Heading)
 	}
-	if result.Answer != "OK" {
+	if !strings.EqualFold(strings.TrimSpace(result.Answer), "OK") {
 		t.Fatalf("answer = %q, want OK", result.Answer)
 	}
 }

@@ -118,7 +118,9 @@ test('the configured primary selectors find the answer in the real markup', () =
 
     const containers = findAll(page, selectors.primary.container);
     assert.equal(containers.length, 1, 'primary container ' + selectors.primary.container + ' no longer matches the page');
-    assert.equal(squashed(textOf(containers[0])), 'OK', 'the answer text is not inside ' + selectors.primary.container);
+    // Google answers the default question with "OK" or "ok" depending on the
+    // day, so the contract is about the place of the answer, not its case.
+    assert.equal(squashed(textOf(containers[0])).toLowerCase(), 'ok', 'the answer text is not inside ' + selectors.primary.container);
 });
 
 test('the semantic fallback selectors still see the heading', () => {

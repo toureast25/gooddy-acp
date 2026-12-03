@@ -40,6 +40,8 @@ func main() {
 		runCDP(os.Args[2:])
 	case "ask":
 		runAsk(os.Args[2:])
+	case "inspect":
+		runInspect(os.Args[2:])
 	case "setup":
 		runSetup(os.Args[2:])
 	case "chrome":
@@ -253,6 +255,89 @@ func runAsk(args []string) {
 		fmt.Println()
 	}
 	fmt.Fprintf(os.Stderr, "strategy: %s\ncomplete: %t\nurl: %s\n", result.Strategy, result.Complete, result.URL)
+}
+
+// runInspect asks one question and reports how the answer is marked up. With
+// --save it refreshes the HTML fixture the extraction tests use, which is how a
+// Google layout change is met with a selector instead of a guess.
+func runInspect(args []string) {
+	port := chrome.Port()
+	config := aimode.DefaultConfig()
+	question := "Reply with exactly one word: OK"
+	save := false
+	savePath := filepath.Join("test", "fixtures", "google-aimode.html")
+	for index := 0; index < len(args); index++ {
+		arg := args[index]
+		switch {
+		case arg == "--save":
+			save = true
+		case strings.HasPrefix(arg, "--save="):
+			save = true
+			savePath = strings.TrimPrefix(arg, "--save=")
+		case strings.HasPrefix(arg, "--question="):
+			question = strings.TrimPrefix(arg, "--question=")
+		case strings.HasPrefix(arg, "--port="):
+			port = parsePort(strings.TrimPrefix(arg, "--port="))
+		case strings.HasPrefix(arg, "--url="):
+			config.URL = strings.TrimPrefix(arg, "--url=")
+		case strings.HasPrefix(arg, "--timeout="):
+			config.Timeout = parseDuration("--timeout", strings.TrimPrefix(arg, "--timeout="))
+		case strings.HasPrefix(arg, "--poll="):
+			config.PollInterval = parseDuration("--poll", strings.TrimPrefix(arg, "--poll="))
+		default:
+			question = strings.Join(args[index:], " ")
+			index = len(args)
+		}
+	}
+
+	endpoint, launched, err := chrome.Ensure(port, 25*time.Second)
+	if err != nil {
+		fail(err)
+	}
+	client, err := cdp.Dial(endpoint, 10*time.Second)
+	if err != nil {
+		fail(err)
+	}
+	defer client.Close()
+	browser, err := aimode.Attach(client, config)
+	if err != nil {
+		fail(err)
+	}
+	defer browser.Close()
+	if launched {
+		fmt.Fprintf(os.Stderr, "launched Chrome on port %d\n", port)
+	}
+	if err := browser.Navigate(config.URL); err != nil {
+		fail(err)
+	}
+
+	result, err := browser.Ask(question, nil)
+	if err != nil {
+		fail(err)
+	}
+	markup, err := browser.AnswerHTML()
+	if err != nil {
+		fail(err)
+	}
+	fmt.Printf("strategy: %s\ncomplete: %t\nurl: %s\nanswer: %s\nmarkup: %d bytes\n",
+		result.Strategy, result.Complete, result.URL, strings.TrimSpace(result.Answer), len(markup))
+
+	if !save {
+		return
+	}
+	if strings.TrimSpace(markup) == "" {
+		fail(fmt.Errorf("the page has no [data-subtree=\"aimc\"] block to save"))
+	}
+	header := "<!-- Real Google AI Mode markup, captured " + time.Now().UTC().Format(time.RFC3339) +
+		" from " + strings.ReplaceAll(result.URL, "-->", "") +
+		"\n     Regenerate with: gooddy inspect --save -->\n"
+	if err := os.MkdirAll(filepath.Dir(savePath), 0o755); err != nil {
+		fail(err)
+	}
+	if err := os.WriteFile(savePath, []byte(header+markup+"\n"), 0o644); err != nil {
+		fail(err)
+	}
+	fmt.Printf("fixture: %s\n", savePath)
 }
 
 func parsePort(value string) int {
