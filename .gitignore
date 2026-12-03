@@ -1,0 +1,14 @@
+node_modules/
+.env
+*.log
+.tmp/
+Google_AI_search_*.md
+test-output.txt
+messages.jsonl
+rpc-requests.json
+runtime/node.exe
+runtime/node
+runtime/node.zip
+runtime/node-*.zip
+runtime/node-*.tar.gz
+runtime/node-*.tar.xz

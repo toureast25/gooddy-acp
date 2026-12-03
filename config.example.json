@@ -1,0 +1,53 @@
+{
+  "coddy": {
+    "baseUrl": "http://127.0.0.1:12345",
+    "tokenEnv": "CODDY_HTTP_TOKEN"
+  },
+  "browser": {
+    "driver": "cdp",
+    "cdpPort": 9222,
+    "cdpUrl": "",
+    "chromePath": "",
+    "chromeProfile": "",
+    "headless": true,
+    "blockMedia": true,
+    "idleCloseMs": 300000,
+    "takeoverDesktop": false,
+    "keepCoddyForeground": true
+  },
+  "google": {
+    "url": "https://www.google.com/aimode?udm=50&nfpr=1",
+    "promptMaxChars": 8192,
+    "timeoutMs": 240000,
+    "pollIntervalMs": 500,
+    "format": "markdown",
+    "attachmentUpload": "auto",
+    "nativeDialogTimeoutMs": 40000,
+    "signInTimeoutMs": 300000
+  },
+  "history": {
+    "mode": "attach"
+  },
+  "mcp": {
+    "configPath": "",
+    "allowProject": false,
+    "timeoutMs": 60000,
+    "maxTools": 80
+  },
+  "agent": {
+    "toolset": "basic",
+    "modesConfig": "",
+    "coddyScheduler": false,
+    "commandTimeoutMs": 120000,
+    "maxToolRounds": 8,
+    "nativeTaskTimeoutMs": 600000,
+    "questionTimeoutMs": 300000
+  },
+  "compaction": {
+    "enable": true,
+    "autoEnable": true,
+    "contextWindowTokens": 64000,
+    "thresholdPercent": 70,
+    "keepRecentTurns": 2
+  }
+}
