@@ -7,8 +7,10 @@ import (
 	"os"
 	"runtime"
 	"strconv"
+	"strings"
 	"time"
 
+	"gooddy-acp/internal/aimode"
 	"gooddy-acp/internal/cdp"
 	"gooddy-acp/internal/chrome"
 	"gooddy-acp/internal/extract"
@@ -29,6 +31,8 @@ func main() {
 		runExtract(os.Args[2:])
 	case "cdp":
 		runCDP(os.Args[2:])
+	case "ask":
+		runAsk(os.Args[2:])
 	case "chrome":
 		if path := chrome.FindExecutable(); path != "" {
 			fmt.Println(path)
@@ -59,7 +63,7 @@ func runExtract(args []string) {
 // Chrome over the hand-written WebSocket client, creates a target, attaches to
 // it and evaluates an expression in the page.
 func runCDP(args []string) {
-	port := 9222
+	port := chrome.Port()
 	if len(args) > 0 {
 		parsed, err := strconv.Atoi(args[0])
 		if err != nil {
@@ -67,9 +71,12 @@ func runCDP(args []string) {
 		}
 		port = parsed
 	}
-	endpoint, err := chrome.DebuggerURL(port, 5*time.Second)
+	endpoint, launched, err := chrome.Ensure(port, 25*time.Second)
 	if err != nil {
 		fail(err)
+	}
+	if launched {
+		fmt.Fprintf(os.Stderr, "launched Chrome on port %d\n", port)
 	}
 	client, err := cdp.Dial(endpoint, 10*time.Second)
 	if err != nil {
@@ -114,11 +121,124 @@ func runCDP(args []string) {
 		jsonx.String(jsonx.Field(evaluation, "type")))
 }
 
+// runAsk is the end-to-end check of the AI Mode layer: it opens the configured
+// page, types the prompt, submits it and prints the answer.
+func runAsk(args []string) {
+	port := chrome.Port()
+	config := aimode.DefaultConfig()
+	verbose := false
+	prompt := ""
+	for index := 0; index < len(args); index++ {
+		arg := args[index]
+		switch {
+		case arg == "-v" || arg == "--verbose":
+			verbose = true
+		case strings.HasPrefix(arg, "--port="):
+			port = parsePort(strings.TrimPrefix(arg, "--port="))
+		case arg == "--port":
+			index++
+			if index >= len(args) {
+				fail(fmt.Errorf("--port needs a value"))
+			}
+			port = parsePort(args[index])
+		case strings.HasPrefix(arg, "--url="):
+			config.URL = strings.TrimPrefix(arg, "--url=")
+		case arg == "--url":
+			index++
+			if index >= len(args) {
+				fail(fmt.Errorf("--url needs a value"))
+			}
+			config.URL = args[index]
+		case strings.HasPrefix(arg, "--timeout="):
+			config.Timeout = parseDuration("--timeout", strings.TrimPrefix(arg, "--timeout="))
+		case arg == "--timeout":
+			index++
+			if index >= len(args) {
+				fail(fmt.Errorf("--timeout needs a value"))
+			}
+			config.Timeout = parseDuration("--timeout", args[index])
+		case strings.HasPrefix(arg, "--poll="):
+			config.PollInterval = parseDuration("--poll", strings.TrimPrefix(arg, "--poll="))
+		case arg == "--":
+			prompt = strings.Join(args[index+1:], " ")
+			index = len(args)
+		default:
+			prompt = strings.Join(args[index:], " ")
+			index = len(args)
+		}
+	}
+	if strings.TrimSpace(prompt) == "" {
+		usage()
+		os.Exit(2)
+	}
+
+	endpoint, launched, err := chrome.Ensure(port, 25*time.Second)
+	if err != nil {
+		fail(err)
+	}
+	client, err := cdp.Dial(endpoint, 10*time.Second)
+	if err != nil {
+		fail(err)
+	}
+	defer client.Close()
+
+	browser, err := aimode.Attach(client, config)
+	if err != nil {
+		fail(err)
+	}
+	defer browser.Close()
+	if verbose {
+		if launched {
+			fmt.Fprintf(os.Stderr, "launched Chrome on port %d\n", port)
+		}
+		fmt.Fprintf(os.Stderr, "target: %s (session %s)\n", browser.TargetID(), browser.SessionID())
+	}
+	if err := browser.Navigate(config.URL); err != nil {
+		fail(err)
+	}
+	if verbose {
+		fmt.Fprintf(os.Stderr, "navigated: %s\n", config.URL)
+	}
+
+	printed := 0
+	result, err := browser.Ask(prompt, func(delta string) {
+		fmt.Print(delta)
+		printed += len(delta)
+	})
+	if err != nil {
+		fail(err)
+	}
+	if printed == 0 {
+		fmt.Println(result.Answer)
+	} else if printed < len(result.Answer) {
+		fmt.Println(result.Answer[printed:])
+	} else {
+		fmt.Println()
+	}
+	fmt.Fprintf(os.Stderr, "strategy: %s\ncomplete: %t\nurl: %s\n", result.Strategy, result.Complete, result.URL)
+}
+
+func parsePort(value string) int {
+	port, err := strconv.Atoi(value)
+	if err != nil || port <= 0 || port > 65535 {
+		fail(fmt.Errorf("port %q is not valid", value))
+	}
+	return port
+}
+
+func parseDuration(name, value string) time.Duration {
+	parsed, err := time.ParseDuration(value)
+	if err != nil || parsed <= 0 {
+		fail(fmt.Errorf("%s %q is not a positive duration", name, value))
+	}
+	return parsed
+}
+
 func fail(err error) {
 	fmt.Fprintln(os.Stderr, "gooddy:", err)
 	os.Exit(1)
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: gooddy <version|chrome|extract <file.html>|cdp [port]>")
+	fmt.Fprintln(os.Stderr, "usage: gooddy <version|chrome|extract <file.html>|cdp [port]|ask [--port=N] [--url=URL] [--timeout=2m] [--poll=500ms] <prompt>>")
 }

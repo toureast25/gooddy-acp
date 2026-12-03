@@ -55,12 +55,15 @@ func containerText(heading *Node, selectors Selectors) string {
 }
 
 // LatestResponse is the text fallback: the last answer heading and everything
-// under it up to the footer, exactly like extractLatestResponse on the Node side.
+// under it up to the last footer, exactly like extractLatestResponse on the
+// Node side. A file card or "Попробовать без персонализации" can appear in the
+// middle of an answer, so the last footer ends it and earlier footer lines are
+// skipped as UI chrome.
 func LatestResponse(pageText string, selectors Selectors) string {
 	lines := strings.Split(strings.ReplaceAll(pageText, "\r", ""), "\n")
 	start := -1
 	for index, line := range lines {
-		if selectors.HeadingPattern.MatchString(strings.TrimSpace(line)) {
+		if selectors.HeadingPattern.MatchString(headingLine(line)) {
 			start = index
 		}
 	}
@@ -68,13 +71,41 @@ func LatestResponse(pageText string, selectors Selectors) string {
 		return ""
 	}
 	end := len(lines)
+	footer := -1
 	for index := start + 1; index < len(lines); index++ {
-		if selectors.FooterPattern.MatchString(strings.TrimSpace(lines[index])) {
-			end = index
-			break
+		if selectors.FooterPattern.MatchString(headingLine(lines[index])) {
+			footer = index
 		}
 	}
-	return strings.TrimSpace(strings.Join(lines[start+1:end], "\n"))
+	if footer >= 0 {
+		end = footer
+	}
+	kept := make([]string, 0, end-start)
+	for index := start + 1; index < end; index++ {
+		if selectors.FooterPattern.MatchString(headingLine(lines[index])) {
+			continue
+		}
+		kept = append(kept, lines[index])
+	}
+	result := strings.TrimSpace(strings.Join(kept, "\n"))
+	if strings.Contains(result, "You are running inside gooddy-acp.") ||
+		strings.Contains(result, "Available tools:") ||
+		strings.HasPrefix(result, `[{"tool":`) {
+		return ""
+	}
+	return result
+}
+
+func headingLine(line string) string {
+	text := strings.TrimSpace(line)
+	hashes := 0
+	for hashes < len(text) && hashes < 6 && text[hashes] == '#' {
+		hashes++
+	}
+	if hashes > 0 && hashes < len(text) && (text[hashes] == ' ' || text[hashes] == '\t') {
+		return strings.TrimSpace(text[hashes:])
+	}
+	return text
 }
 
 // Blocked reports whether the page is a captcha or an unusual-traffic warning.
