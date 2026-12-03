@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -21,25 +22,32 @@ import (
 	"gooddy-acp/internal/acp"
 	"gooddy-acp/internal/aimode"
 	"gooddy-acp/internal/jsonx"
+	"gooddy-acp/internal/modes"
+	"gooddy-acp/internal/prompts"
+	"gooddy-acp/internal/tools"
 )
 
 const (
-	agentName    = "gooddy-acp"
-	agentTitle   = "Google AI Mode through Chrome DevTools"
-	modelID      = "google-ai-mode"
-	modelName    = "Google AI Mode"
-	defaultMode  = "agent"
-	promptLimit  = 8192
-	defaultIdle  = 5 * time.Minute
-	turnContext  = `(?is)<turn_context>.*?</turn_context>`
-	chunkMessage = "session/update"
+	agentName         = "gooddy-acp"
+	agentTitle        = "Google AI Mode through Chrome DevTools"
+	modelID           = "google-ai-mode"
+	modelName         = "Google AI Mode"
+	defaultMode       = "agent"
+	promptLimit       = 8192
+	defaultIdle       = 5 * time.Minute
+	defaultToolRounds = 8
+	defaultHeartbeat  = 10 * time.Second
+	permissionTimeout = 5 * time.Minute
+	maximumToolOutput = 60000
+	turnContext       = `(?is)<turn_context>.*?</turn_context>`
+	chunkMessage      = "session/update"
 )
 
 var turnContextPattern = regexp.MustCompile(turnContext)
 
 // Driver is one attached browser tab driving AI Mode.
 type Driver interface {
-	Prompt(ctx context.Context, prompt string, onChunk func(string)) (aimode.Result, error)
+	Prompt(ctx context.Context, prompt string, attachments []aimode.Attachment, onChunk func(string)) (aimode.Result, error)
 	Close() error
 }
 
@@ -55,23 +63,54 @@ type Config struct {
 	MaxPromptChars int
 	CompactEnabled bool
 	IdleClose      time.Duration
+	MaxToolRounds  int
+	ToolHeartbeat  time.Duration
+	PromptsPath    string
+	ModesPath      string
+	Toolset        string
+	HistoryMode    string
 	Log            func(string)
 }
 
 // DefaultConfig mirrors the relevant defaults of src/config.js.
 func DefaultConfig() Config {
+	home := homeDirectory()
 	config := Config{
-		Home:           homeDirectory(),
+		Home:           home,
 		Version:        "0.1.0",
 		MaxPromptChars: promptLimit,
 		CompactEnabled: true,
 		IdleClose:      defaultIdle,
+		MaxToolRounds:  defaultToolRounds,
+		ToolHeartbeat:  defaultHeartbeat,
+		PromptsPath:    filepath.Join(home, "gooddy", "prompts.json"),
+		ModesPath:      filepath.Join(home, "gooddy", "modes.json"),
+		Toolset:        "basic",
+		HistoryMode:    "attach",
 	}
 	if value, err := strconv.Atoi(strings.TrimSpace(os.Getenv("GOODDY_GOOGLE_PROMPT_MAX_CHARS"))); err == nil && value > 0 {
 		config.MaxPromptChars = value
 	}
 	if value, err := strconv.Atoi(strings.TrimSpace(os.Getenv("GOODDY_IDLE_CLOSE_MS"))); err == nil && value > 0 {
 		config.IdleClose = time.Duration(value) * time.Millisecond
+	}
+	if value, err := strconv.Atoi(strings.TrimSpace(os.Getenv("GOODDY_MAX_TOOL_ROUNDS"))); err == nil && value > 0 {
+		config.MaxToolRounds = value
+	}
+	if value, err := strconv.Atoi(strings.TrimSpace(os.Getenv("GOODDY_TOOL_HEARTBEAT_MS"))); err == nil && value > 0 {
+		config.ToolHeartbeat = time.Duration(value) * time.Millisecond
+	}
+	if value := strings.TrimSpace(os.Getenv("GOODDY_PROMPTS_CONFIG")); value != "" {
+		config.PromptsPath = value
+	}
+	if value := strings.TrimSpace(os.Getenv("GOODDY_MODES_CONFIG")); value != "" {
+		config.ModesPath = value
+	}
+	if strings.ToLower(strings.TrimSpace(os.Getenv("GOODDY_TOOLSET"))) == "full" {
+		config.Toolset = "full"
+	}
+	if value := strings.ToLower(strings.TrimSpace(os.Getenv("GOODDY_HISTORY"))); value == "0" || value == "2" || value == "drop" || value == "none" || value == "off" || value == "no" || value == "false" {
+		config.HistoryMode = "drop"
 	}
 	if value := strings.ToLower(strings.TrimSpace(os.Getenv("GOODDY_COMPACT_ENABLED"))); value != "" {
 		config.CompactEnabled = !(value == "0" || value == "false" || value == "no" || value == "off")
@@ -90,18 +129,23 @@ func homeDirectory() string {
 }
 
 type session struct {
-	id    string
-	cwd   string
-	title string
-	mode  string
+	id           string
+	cwd          string
+	title        string
+	mode         string
+	systemPrompt string
 
-	mu      sync.Mutex
-	active  bool
-	cancel  context.CancelFunc
-	driver  Driver
-	idle    *time.Timer
-	closed  bool
-	history []map[string]any
+	mu             sync.Mutex
+	active         bool
+	cancel         context.CancelFunc
+	driver         Driver
+	idle           *time.Timer
+	closed         bool
+	history        []map[string]any
+	grants         map[string]bool
+	modeTools      []string
+	modeMCP        modes.MCP
+	appliedContext map[string]string
 }
 
 // Agent is the ACP request handler.
@@ -125,6 +169,27 @@ func New(config Config, factory DriverFactory) *Agent {
 	}
 	if config.IdleClose <= 0 {
 		config.IdleClose = defaultIdle
+	}
+	if config.Home == "" {
+		config.Home = homeDirectory()
+	}
+	if config.MaxToolRounds <= 0 {
+		config.MaxToolRounds = defaultToolRounds
+	}
+	if config.ToolHeartbeat <= 0 {
+		config.ToolHeartbeat = defaultHeartbeat
+	}
+	if config.Toolset == "" {
+		config.Toolset = "basic"
+	}
+	if config.HistoryMode == "" {
+		config.HistoryMode = "attach"
+	}
+	if config.PromptsPath == "" {
+		config.PromptsPath = filepath.Join(config.Home, "gooddy", "prompts.json")
+	}
+	if config.ModesPath == "" {
+		config.ModesPath = filepath.Join(config.Home, "gooddy", "modes.json")
 	}
 	if config.Log == nil {
 		config.Log = func(string) {}
@@ -187,7 +252,7 @@ func (a *Agent) Request(ctx context.Context, method string, params any) (any, er
 		if err != nil {
 			return nil, err
 		}
-		return a.runPrompt(ctx, s, promptText(jsonx.Field(params, "prompt")))
+		return a.runPrompt(ctx, s, jsonx.Field(params, "prompt"))
 
 	case "session/cancel":
 		a.cancelSession(jsonx.String(jsonx.Field(params, "sessionId")))
@@ -364,7 +429,14 @@ func (a *Agent) newSession(id string, params any) *session {
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
-	s := &session{id: id, cwd: cwd, mode: defaultMode}
+	s := &session{
+		id:             id,
+		cwd:            cwd,
+		mode:           defaultMode,
+		systemPrompt:   systemPromptOf(params),
+		grants:         make(map[string]bool),
+		appliedContext: make(map[string]string),
+	}
 	a.mu.Lock()
 	a.sessions[id] = s
 	a.mu.Unlock()
@@ -388,38 +460,15 @@ func (a *Agent) requireSession(params any) (*session, error) {
 	return nil, &acp.Error{Code: -32002, Message: "Unknown session", Data: map[string]any{"sessionId": id}}
 }
 
-// promptText extracts the text blocks Coddy sends. Images and resources are
-// attached later by the tool layer.
-func promptText(raw any) string {
-	switch value := raw.(type) {
-	case string:
-		return value
-	case []any:
-		parts := make([]string, 0, len(value))
-		for _, item := range value {
-			block, err := jsonx.Object(item)
-			if err != nil {
-				continue
-			}
-			switch jsonx.String(block["type"]) {
-			case "text", "":
-				parts = append(parts, jsonx.String(block["text"]))
-			case "resource":
-				resource, _ := jsonx.Object(block["resource"])
-				parts = append(parts, jsonx.String(resource["text"]))
-			}
-		}
-		return strings.Join(parts, "\n")
-	case map[string]any:
-		return jsonx.String(value["text"])
-	default:
-		return ""
-	}
-}
-
-func (a *Agent) runPrompt(ctx context.Context, s *session, text string) (any, error) {
+// runPrompt is one Coddy turn: it builds the tool manifest, runs the AI Mode
+// rounds, executes requested tools and reports their progress over ACP.
+func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error) {
 	if s == nil {
 		return nil, acp.Errorf(-32002, "Unknown session")
+	}
+	text, attachments, err := parsePrompt(raw, s.cwd)
+	if err != nil {
+		return nil, err
 	}
 	text = strings.TrimSpace(turnContextPattern.ReplaceAllString(text, ""))
 	if text == "" {
@@ -446,6 +495,7 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, text string) (any, er
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
+	mode := s.mode
 	s.mu.Unlock()
 
 	defer func() {
@@ -462,26 +512,135 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, text string) (any, er
 		return nil, acp.Errorf(-32603, "%s", err.Error())
 	}
 
-	result, err := driver.Prompt(runCtx, text, func(delta string) {
-		if delta != "" {
+	modeConfig, ok := modes.Read(a.config.ModesPath)[mode]
+	if !ok {
+		modeConfig = modes.Defaults()[defaultMode]
+	}
+	s.mu.Lock()
+	s.modeTools = modeConfig.Tools
+	s.modeMCP = modeConfig.MCP
+	s.mu.Unlock()
+	toolList := filterTools(tools.Basic(s.cwd), modeConfig.Tools)
+	promptSet := prompts.Read(a.config.PromptsPath)
+	pack := a.buildContextPack(s, toolList, promptSet)
+	applied := make(map[string]string, len(pack.fingerprints))
+	s.mu.Lock()
+	for name, fingerprint := range s.appliedContext {
+		applied[name] = fingerprint
+	}
+	s.mu.Unlock()
+
+	var pending []tools.CallResult
+	for round := 0; round < a.config.MaxToolRounds; round++ {
+		filter := &tools.ToolBlockFilter{}
+		emit := func(value string) {
+			if value == "" {
+				return
+			}
 			a.update(s.id, map[string]any{
 				"sessionUpdate": "agent_message_chunk",
-				"content":       map[string]any{"type": "text", "text": delta},
+				"content":       map[string]any{"type": "text", "text": value},
 			})
 		}
-	})
-	if err != nil {
+		roundAttachments := make([]aimode.Attachment, 0, len(attachments)+len(pack.attachments)+1)
+		if round == 0 {
+			roundAttachments = append(roundAttachments, attachments...)
+		}
+		var updates []aimode.Attachment
+		for _, item := range pack.attachments {
+			if pack.fingerprints[item.Name] != applied[item.Name] {
+				updates = append(updates, item)
+			}
+		}
+		roundAttachments = append(roundAttachments, updates...)
+		if round > 0 {
+			roundAttachments = append(roundAttachments, resultsAttachment(pending, round, promptSet))
+		}
+		turnPrompt := text
+		if round > 0 {
+			turnPrompt = promptSet.Text("toolResults")
+		}
+
+		answer, err := driver.Prompt(runCtx, turnPrompt, roundAttachments, func(delta string) {
+			emit(filter.Push(delta))
+		})
+		if err != nil {
+			if runCtx.Err() != nil {
+				return map[string]any{"stopReason": "cancelled"}, nil
+			}
+			return nil, acp.Errorf(-32603, "%s", err.Error())
+		}
+		emit(filter.Finish())
+		if len(updates) > 0 && len(roundAttachments) > 0 {
+			for name, fingerprint := range pack.fingerprints {
+				applied[name] = fingerprint
+			}
+			s.mu.Lock()
+			s.appliedContext = applied
+			s.mu.Unlock()
+		}
+
+		calls, parseErr := tools.ParseCalls(answer.Answer)
+		if parseErr != nil {
+			pending = []tools.CallResult{{
+				Call:    tools.Call{ID: "gooddy-tools"},
+				Text:    "Error: invalid tool protocol: " + parseErr.Error(),
+				IsError: true,
+			}}
+			continue
+		}
+		if len(calls) == 0 {
+			if strings.TrimSpace(answer.Answer) != "" {
+				s.mu.Lock()
+				s.history = append(s.history, map[string]any{"user": text, "assistant": answer.Answer})
+				s.mu.Unlock()
+			}
+			return map[string]any{"stopReason": "end_turn"}, nil
+		}
+		if !a.anyCallAllowed(s, toolList, calls) {
+			return map[string]any{"stopReason": "agent_refused"}, nil
+		}
+		results := make([]tools.CallResult, 0, len(calls))
+		for _, call := range calls {
+			results = append(results, a.executeCall(runCtx, s, toolList, call))
+		}
 		if runCtx.Err() != nil {
 			return map[string]any{"stopReason": "cancelled"}, nil
 		}
-		return nil, acp.Errorf(-32603, "%s", err.Error())
+		pending = results
 	}
-	if strings.TrimSpace(result.Answer) != "" {
-		s.mu.Lock()
-		s.history = append(s.history, map[string]any{"user": text, "assistant": result.Answer})
-		s.mu.Unlock()
+	return map[string]any{"stopReason": "max_turns"}, nil
+}
+
+func filterTools(available []*tools.Tool, patterns []string) []*tools.Tool {
+	filtered := make([]*tools.Tool, 0, len(available))
+	for _, tool := range available {
+		if modes.MatchesTool(tool.ID, patterns) {
+			filtered = append(filtered, tool)
+		}
 	}
-	return map[string]any{"stopReason": "end_turn"}, nil
+	return filtered
+}
+
+func (a *Agent) anyCallAllowed(s *session, available []*tools.Tool, calls []tools.Call) bool {
+	s.mu.Lock()
+	patterns := append([]string(nil), s.modeTools...)
+	s.mu.Unlock()
+	for _, call := range calls {
+		if modes.MatchesTool(call.ID, patterns) && findTool(available, call.ID) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func findTool(available []*tools.Tool, id string) *tools.Tool {
+	for _, tool := range available {
+		if tool.ID == id {
+			return tool
+		}
+	}
+	return nil
 }
 
 func firstLine(text string) string {

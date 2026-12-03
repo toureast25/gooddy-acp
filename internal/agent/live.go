@@ -82,8 +82,8 @@ type liveDriver struct {
 	browser *aimode.Browser
 }
 
-func (d *liveDriver) Prompt(ctx context.Context, prompt string, onChunk func(string)) (aimode.Result, error) {
-	return d.browser.AskContext(ctx, prompt, onChunk)
+func (d *liveDriver) Prompt(ctx context.Context, prompt string, attachments []aimode.Attachment, onChunk func(string)) (aimode.Result, error) {
+	return d.browser.AskAttachments(ctx, prompt, attachments, onChunk)
 }
 
 func (d *liveDriver) Close() error {

@@ -399,6 +399,13 @@ func (b *Browser) Ask(prompt string, onChunk func(string)) (Result, error) {
 // AskContext is Ask with cancellation: when ctx ends the polling stops and the
 // context error is returned.
 func (b *Browser) AskContext(ctx context.Context, prompt string, onChunk func(string)) (Result, error) {
+	return b.AskAttachments(ctx, prompt, nil, onChunk)
+}
+
+// AskAttachments uploads files to the composer before typing the prompt. When
+// the page has no attachment channel, small text payloads are inlined into the
+// prompt itself, mirroring prompt() in src/google-ai-mode.js.
+func (b *Browser) AskAttachments(ctx context.Context, prompt string, attachments []Attachment, onChunk func(string)) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
@@ -411,6 +418,21 @@ func (b *Browser) AskContext(ctx context.Context, prompt string, onChunk func(st
 	if _, err := b.waitForInput(ctx); err != nil {
 		return Result{}, err
 	}
+	if len(attachments) > 0 {
+		if err := b.uploadAttachments(ctx, attachments); err != nil {
+			inline := inlineAttachments(attachments, inlineBudget)
+			if inline == "" || (b.config.MaxPromptChars > 0 && utf8.RuneCountInString(prompt)+utf8.RuneCountInString(inline) > b.config.MaxPromptChars) {
+				return Result{}, err
+			}
+			prompt = inline + prompt
+		}
+	}
+	return b.submit(ctx, prompt, onChunk)
+}
+
+// submit runs one turn on a composer that is already focused and populated
+// with the files for this prompt.
+func (b *Browser) submit(ctx context.Context, prompt string, onChunk func(string)) (Result, error) {
 	before, err := b.Snapshot()
 	if err != nil {
 		return Result{}, err

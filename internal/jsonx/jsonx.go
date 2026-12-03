@@ -44,6 +44,80 @@ func Encode(value any) ([]byte, error) {
 	return buffer.Bytes(), nil
 }
 
+// EncodeIndent writes a value tree as indented JSON: indent is one level. An
+// empty indent produces the same bytes as Encode.
+func EncodeIndent(value any, indent string) ([]byte, error) {
+	var buffer bytes.Buffer
+	if err := encodeIndented(&buffer, value, "", indent, 0); err != nil {
+		return nil, err
+	}
+	return buffer.Bytes(), nil
+}
+
+func encodeIndented(buffer *bytes.Buffer, value any, prefix, indent string, level int) error {
+	switch typed := value.(type) {
+	case []any:
+		if len(typed) == 0 {
+			buffer.WriteString("[]")
+			return nil
+		}
+		buffer.WriteByte('[')
+		for index, item := range typed {
+			if index > 0 {
+				buffer.WriteByte(',')
+			}
+			writeNewline(buffer, prefix, indent, level+1)
+			if err := encodeIndented(buffer, item, prefix, indent, level+1); err != nil {
+				return err
+			}
+		}
+		writeNewline(buffer, prefix, indent, level)
+		buffer.WriteByte(']')
+		return nil
+	case map[string]any:
+		if len(typed) == 0 {
+			buffer.WriteString("{}")
+			return nil
+		}
+		keys := make([]string, 0, len(typed))
+		for key := range typed {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		buffer.WriteByte('{')
+		for index, key := range keys {
+			if index > 0 {
+				buffer.WriteByte(',')
+			}
+			writeNewline(buffer, prefix, indent, level+1)
+			encodeString(buffer, key)
+			buffer.WriteByte(':')
+			if indent != "" {
+				buffer.WriteByte(' ')
+			}
+			if err := encodeIndented(buffer, typed[key], prefix, indent, level+1); err != nil {
+				return err
+			}
+		}
+		writeNewline(buffer, prefix, indent, level)
+		buffer.WriteByte('}')
+		return nil
+	default:
+		return encode(buffer, value)
+	}
+}
+
+func writeNewline(buffer *bytes.Buffer, prefix, indent string, level int) {
+	if indent == "" {
+		return
+	}
+	buffer.WriteByte('\n')
+	buffer.WriteString(prefix)
+	for index := 0; index < level; index++ {
+		buffer.WriteString(indent)
+	}
+}
+
 type parser struct {
 	data []byte
 	pos  int

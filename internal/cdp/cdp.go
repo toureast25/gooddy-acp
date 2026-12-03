@@ -44,6 +44,7 @@ type Client struct {
 	next      int64
 	pending   map[int64]chan response
 	events    chan Event
+	subscribers map[string][]chan Event
 	done      chan struct{}
 	closeOnce sync.Once
 	err       error
@@ -56,10 +57,11 @@ func Dial(endpoint string, timeout time.Duration) (*Client, error) {
 		return nil, err
 	}
 	client := &Client{
-		conn:    conn,
-		pending: make(map[int64]chan response),
-		events:  make(chan Event, 256),
-		done:    make(chan struct{}),
+		conn:        conn,
+		pending:     make(map[int64]chan response),
+		events:      make(chan Event, 256),
+		subscribers: make(map[string][]chan Event),
+		done:        make(chan struct{}),
 	}
 	go client.readLoop()
 	return client, nil
@@ -97,14 +99,25 @@ func (c *Client) readLoop() {
 		if method == "" {
 			continue
 		}
-		select {
-		case c.events <- Event{
+		event := Event{
 			Method:    method,
 			Params:    incoming["params"],
 			SessionID: jsonx.String(incoming["sessionId"]),
-		}:
+		}
+		select {
+		case c.events <- event:
 		default:
 			// A slow reader must never stall the protocol.
+		}
+		c.mu.Lock()
+		subscribers := append([]chan Event{}, c.subscribers[event.SessionID]...)
+		subscribers = append(subscribers, c.subscribers[""]...)
+		c.mu.Unlock()
+		for _, channel := range subscribers {
+			select {
+			case channel <- event:
+			default:
+			}
 		}
 	}
 }
@@ -193,6 +206,18 @@ func (c *Client) failure() error {
 // Events delivers notifications. The channel is buffered and drops events when
 // nobody reads it.
 func (c *Client) Events() <-chan Event { return c.events }
+
+// EventsFor delivers notifications of one target session, so several tabs can
+// watch the protocol at once instead of stealing each other's events. An empty
+// session id receives every event. The channel is buffered and drops events
+// when nobody reads it.
+func (c *Client) EventsFor(sessionID string) <-chan Event {
+	channel := make(chan Event, 64)
+	c.mu.Lock()
+	c.subscribers[sessionID] = append(c.subscribers[sessionID], channel)
+	c.mu.Unlock()
+	return channel
+}
 
 // Done is closed when the connection ends.
 func (c *Client) Done() <-chan struct{} { return c.done }

@@ -15,18 +15,21 @@ import (
 )
 
 type fakeDriver struct {
-	prompts  []string
-	answer   string
-	onChunk  []string
-	waitCtx  bool
-	closed   bool
-	closeMu  sync.Mutex
-	blocked  chan struct{}
-	finished chan struct{}
+	prompts     []string
+	attachments [][]aimode.Attachment
+	answers     []string
+	answer      string
+	onChunk     []string
+	waitCtx     bool
+	closed      bool
+	closeMu     sync.Mutex
+	blocked     chan struct{}
+	finished    chan struct{}
 }
 
-func (d *fakeDriver) Prompt(ctx context.Context, prompt string, onChunk func(string)) (aimode.Result, error) {
+func (d *fakeDriver) Prompt(ctx context.Context, prompt string, attachments []aimode.Attachment, onChunk func(string)) (aimode.Result, error) {
 	d.prompts = append(d.prompts, prompt)
+	d.attachments = append(d.attachments, attachments)
 	if d.waitCtx {
 		<-ctx.Done()
 		return aimode.Result{}, ctx.Err()
@@ -34,10 +37,15 @@ func (d *fakeDriver) Prompt(ctx context.Context, prompt string, onChunk func(str
 	for _, chunk := range d.onChunk {
 		onChunk(chunk)
 	}
+	answer := d.answer
+	if len(d.answers) > 0 {
+		answer = d.answers[0]
+		d.answers = d.answers[1:]
+	}
 	if d.finished != nil {
 		close(d.finished)
 	}
-	return aimode.Result{Answer: d.answer, Strategy: "primary", Complete: true}, nil
+	return aimode.Result{Answer: answer, Strategy: "primary", Complete: true}, nil
 }
 
 func (d *fakeDriver) Close() error {
@@ -105,7 +113,7 @@ func (c *capture) notifications(t *testing.T) []map[string]any {
 
 func newAgent(t *testing.T, factory DriverFactory) (*Agent, *capture) {
 	t.Helper()
-	agent := New(Config{Version: "test", MaxPromptChars: 8192, CompactEnabled: true, IdleClose: time.Minute}, factory)
+	agent := New(Config{Home: t.TempDir(), Version: "test", MaxPromptChars: 8192, CompactEnabled: true, IdleClose: time.Minute}, factory)
 	capture := newCapture(t)
 	agent.SetPeer(capture.peer)
 	return agent, capture
@@ -113,7 +121,12 @@ func newAgent(t *testing.T, factory DriverFactory) (*Agent, *capture) {
 
 func newSession(t *testing.T, agent *Agent) string {
 	t.Helper()
-	response, err := agent.Request(context.Background(), "session/new", map[string]any{"cwd": t.TempDir(), "mcpServers": []any{}})
+	return newSessionAt(t, agent, t.TempDir())
+}
+
+func newSessionAt(t *testing.T, agent *Agent, cwd string) string {
+	t.Helper()
+	response, err := agent.Request(context.Background(), "session/new", map[string]any{"cwd": cwd, "mcpServers": []any{}})
 	if err != nil {
 		t.Fatalf("session/new: %v", err)
 	}
