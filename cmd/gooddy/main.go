@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"gooddy-acp/internal/aimode"
 	"gooddy-acp/internal/cdp"
 	"gooddy-acp/internal/chrome"
+	"gooddy-acp/internal/coddysetup"
 	"gooddy-acp/internal/extract"
 	"gooddy-acp/internal/jsonx"
 )
@@ -38,6 +40,8 @@ func main() {
 		runCDP(os.Args[2:])
 	case "ask":
 		runAsk(os.Args[2:])
+	case "setup":
+		runSetup(os.Args[2:])
 	case "chrome":
 		if path := chrome.FindExecutable(); path != "" {
 			fmt.Println(path)
@@ -270,6 +274,50 @@ func parseDuration(name, value string) time.Duration {
 func fail(err error) {
 	fmt.Fprintln(os.Stderr, "gooddy:", err)
 	os.Exit(1)
+}
+
+// runSetup registers this binary as an ACP provider in Coddy's config.yaml, so
+// installing the Go provider needs no Node script.
+func runSetup(args []string) {
+	options, err := coddysetup.DefaultOptions()
+	if err != nil {
+		fail(err)
+	}
+	dryRun := false
+	configPath := ""
+	for _, argument := range args {
+		switch {
+		case argument == "--dry-run":
+			dryRun = true
+		case strings.HasPrefix(argument, "--config="):
+			configPath = strings.TrimPrefix(argument, "--config=")
+		default:
+			fail(fmt.Errorf("unknown setup option %q", argument))
+		}
+	}
+	if configPath == "" {
+		configPath = filepath.Join(filepath.FromSlash(options.CoddyHome), "config.yaml")
+	}
+	if dryRun {
+		source, readErr := os.ReadFile(configPath)
+		if readErr != nil {
+			source = []byte("providers:\n\nmodels:\n")
+		}
+		result, applyErr := coddysetup.Apply(string(source), options)
+		if applyErr != nil {
+			fail(applyErr)
+		}
+		fmt.Println(result.Source)
+		return
+	}
+	result, err := coddysetup.Write(configPath, options)
+	if err != nil {
+		fail(err)
+	}
+	fmt.Printf("provider: gooddy (acp) -> %s\n", options.Command)
+	fmt.Printf("config:   %s\n", configPath)
+	fmt.Printf("changed:  provider=%t model=%t\n", result.ProviderSet, result.ModelSet)
+	fmt.Println("Coddy reloads config.yaml on its own; restart it if the provider does not appear.")
 }
 
 func usage() {
