@@ -245,11 +245,6 @@ func (p *contextPack) add(name string, data []byte) {
 
 func (a *Agent) buildContextPack(s *session, available []*tools.Tool, promptSet prompts.Set) contextPack {
 	pack := contextPack{fingerprints: make(map[string]string)}
-	if len(available) > 0 {
-		if payload, err := jsonx.EncodeIndent(tools.Manifest(available, promptSet), "  "); err == nil {
-			pack.add("gooddy-tools.json", payload)
-		}
-	}
 	s.mu.Lock()
 	systemPrompt := s.systemPrompt
 	s.mu.Unlock()
@@ -259,12 +254,16 @@ func (a *Agent) buildContextPack(s *session, available []*tools.Tool, promptSet 
 	return pack
 }
 
-func resultsAttachment(results []tools.CallResult, round int, promptSet prompts.Set) aimode.Attachment {
-	payload, err := jsonx.EncodeIndent(tools.ResultsManifest(results, promptSet), "  ")
+// requestAttachment is the single file a turn travels in: instructions,
+// environment, the tools array and the input (the question or the tool
+// outputs). Google reads an attachment by itself, so no pointer is needed in
+// the prompt text.
+func requestAttachment(document map[string]any) aimode.Attachment {
+	payload, err := jsonx.EncodeIndent(document, "  ")
 	if err != nil {
 		payload = []byte("{}")
 	}
-	return aimode.Attachment{Name: fmt.Sprintf("gooddy-tool-results-%d.json", round), Data: payload}
+	return aimode.Attachment{Name: "gooddy-request.json", Data: payload}
 }
 
 // executeCall validates, asks permission and runs one tool, streaming the same

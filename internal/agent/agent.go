@@ -511,28 +511,31 @@ func askContextValues(prompt string) map[string]any {
 // array of function definitions. Templates come from the prompts config, so
 // every block is editable like any other prompt. GOODDY_ASK_CONTEXT=0 turns the
 // envelope off and sends the question as it is.
-func buildTurnPrompt(promptSet prompts.Set, toolList []*tools.Tool, prompt string, hasAttachments bool) string {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("GOODDY_ASK_CONTEXT"))) {
-	case "0", "false", "off", "no":
-		return prompt
+// buildRequestDocument is the single file a turn travels in: instructions,
+// context, the tools array and the input. On a tool round the input is the
+// function_call_output list — the second step of the Responses API — so the
+// provider sends one document instead of several attachments.
+func buildRequestDocument(promptSet prompts.Set, toolList []*tools.Tool, prompt string, hasAttachments bool, results []tools.CallResult) map[string]any {
+	document := map[string]any{
+		"instructions": strings.Join([]string{
+			promptSet.Text("askContextRole"),
+			promptSet.Text("askContextInstructions"),
+			promptSet.Text("askContextConstraints"),
+		}, "\n\n"),
+		"context": askSystemText(promptSet, askContextValues(prompt), hasAttachments),
+		"tools":   tools.Functions(toolList),
 	}
-	template := promptSet.Text("askContext")
-	if strings.TrimSpace(template) == "" {
-		return prompt
+	if len(results) > 0 {
+		document["input"] = toolOutputs(results)
+		return document
 	}
-	values := askContextValues(prompt)
-	values["role"] = promptSet.Text("askContextRole")
-	values["instructions"] = promptSet.Text("askContextInstructions")
-	values["constraints"] = promptSet.Text("askContextConstraints")
-	values["context"] = askSystemText(promptSet, values, hasAttachments)
-	values["input"] = encodeJSON([]any{map[string]any{"role": "user", "content": prompt}})
-	values["tools"] = encodeJSON(tools.Functions(toolList))
-	return prompts.Render(template, values)
+	document["input"] = []any{map[string]any{"role": "user", "content": prompt}}
+	return document
 }
 
-// buildToolOutputPrompt renders the follow-up round as function_call_output
-// entries, each tied to its call_id, exactly like the Responses API asks for.
-func buildToolOutputPrompt(promptSet prompts.Set, results []tools.CallResult) string {
+// toolOutputs renders tool results the way the Responses API returns them:
+// function_call_output entries tied to their call_id.
+func toolOutputs(results []tools.CallResult) []any {
 	outputs := make([]any, 0, len(results))
 	for _, result := range results {
 		text := result.Text
@@ -545,13 +548,11 @@ func buildToolOutputPrompt(promptSet prompts.Set, results []tools.CallResult) st
 			"output":  text,
 		})
 	}
-	template := promptSet.Text("toolCallOutput")
-	if strings.TrimSpace(template) == "" {
-		return promptSet.Text("toolResults")
-	}
-	return prompts.Render(template, map[string]any{"input": encodeJSON(outputs)})
+	return outputs
 }
 
+// buildToolOutputPrompt renders the follow-up round as function_call_output
+// entries, each tied to its call_id, exactly like the Responses API asks for.
 func encodeJSON(value any) string {
 	data, err := jsonx.Encode(value)
 	if err != nil {
@@ -692,14 +693,15 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 			}
 		}
 		roundAttachments = append(roundAttachments, updates...)
-		if round > 0 {
-			roundAttachments = append(roundAttachments, resultsAttachment(pending, round, promptSet))
-		}
 		var turnPrompt string
 		if round == 0 {
-			turnPrompt = buildTurnPrompt(promptSet, toolList, text, len(roundAttachments) > 0)
+			roundAttachments = append(roundAttachments, requestAttachment(
+				buildRequestDocument(promptSet, toolList, text, len(roundAttachments) > 0, nil)))
+			turnPrompt = text
 		} else {
-			turnPrompt = buildToolOutputPrompt(promptSet, pending)
+			roundAttachments = append(roundAttachments, requestAttachment(
+				buildRequestDocument(promptSet, toolList, "", false, pending)))
+			turnPrompt = promptSet.Text("toolResults")
 		}
 
 		streamedAny := false

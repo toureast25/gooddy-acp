@@ -39,14 +39,16 @@ func TestPromptExecutesAToolAndFeedsResultsBack(t *testing.T) {
 	if len(driver.prompts) != 2 {
 		t.Fatalf("prompts = %v", driver.prompts)
 	}
-	if !strings.Contains(driver.prompts[1], "function_call_output") || !strings.Contains(driver.prompts[1], `"call_id":"read"`) {
-		t.Fatalf("second prompt = %q", driver.prompts[1])
+	second := findAttachment(driver.attachments[1], "gooddy-request.json")
+	if second == nil || !strings.Contains(string(second.Data), "function_call_output") || !strings.Contains(string(second.Data), `"read"`) {
+		t.Fatalf("second round attachments = %v", attachmentNames(driver.attachments[1]))
 	}
-	if !contains(attachmentNames(driver.attachments[0]), "gooddy-tools.json") {
+	request := findAttachment(driver.attachments[0], "gooddy-request.json")
+	if request == nil || !strings.Contains(string(request.Data), `"tools"`) || !strings.Contains(string(request.Data), `"input"`) {
 		t.Fatalf("first round attachments = %v", attachmentNames(driver.attachments[0]))
 	}
-	results := findAttachment(driver.attachments[1], "gooddy-tool-results-1.json")
-	if results == nil || !strings.Contains(string(results.Data), "hello") || !strings.Contains(string(results.Data), "note.txt") {
+	results := findAttachment(driver.attachments[1], "gooddy-request.json")
+	if results == nil || !strings.Contains(string(results.Data), "hello") || !strings.Contains(string(results.Data), "function_call_output") {
 		t.Fatalf("tool results = %v", attachmentNames(driver.attachments[1]))
 	}
 
@@ -105,7 +107,7 @@ func TestPromptReportsAMissingPermissionClient(t *testing.T) {
 	if jsonx.String(jsonx.Field(result, "stopReason")) != "end_turn" {
 		t.Fatalf("result = %v", result)
 	}
-	results := findAttachment(driver.attachments[1], "gooddy-tool-results-1.json")
+	results := findAttachment(driver.attachments[1], "gooddy-request.json")
 	if results == nil || !strings.Contains(string(results.Data), "permission request failed") {
 		t.Fatalf("tool results = %v", attachmentNames(driver.attachments[1]))
 	}
@@ -123,7 +125,7 @@ func TestPromptAddsAttachmentsToTheFirstRound(t *testing.T) {
 		t.Fatal(err)
 	}
 	names := attachmentNames(driver.attachments[0])
-	if !contains(names, "shot.png") || !contains(names, "gooddy-tools.json") {
+	if !contains(names, "shot.png") || !contains(names, "gooddy-request.json") {
 		t.Fatalf("attachments = %v", names)
 	}
 }

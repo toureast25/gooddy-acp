@@ -559,22 +559,30 @@ func TestSystemAttachmentsAreMarkedAsProviderMaterial(t *testing.T) {
 		t.Fatal(err)
 	}
 	prompt := driver.prompts[0]
-	if !strings.Contains(prompt, "СИСТЕМНЫЕ") {
-		t.Fatalf("the system note is missing: %q", prompt)
+	if prompt != "Что в файле проекта?" {
+		t.Fatalf("the prompt must carry only the question now: %q", prompt)
 	}
-	if !strings.Contains(prompt, "gooddy-tools.json") {
-		t.Fatalf("the note does not name the tool manifest: %q", prompt)
+	request := findAttachment(driver.attachments[0], "gooddy-request.json")
+	if request == nil {
+		t.Fatalf("no request document: %v", attachmentNames(driver.attachments[0]))
 	}
-	for _, block := range []string{"<role>", "<instructions>", "<constraints>", "<context>", "<tools>", "<input>"} {
-		if !strings.Contains(prompt, block) {
-			t.Fatalf("the prompt is missing the %s block: %q", block, prompt)
+	document := string(request.Data)
+	if !strings.Contains(document, "системный манифест") {
+		t.Fatalf("the manifest note is missing from the request: %q", document)
+	}
+	if !strings.Contains(document, "gooddy-tools.json") {
+		t.Fatalf("the note does not name the tool manifest: %q", document)
+	}
+	for _, field := range []string{`"instructions"`, `"context"`, `"tools"`, `"input"`} {
+		if !strings.Contains(document, field) {
+			t.Fatalf("the request is missing the %s field: %q", field, document)
 		}
 	}
-	if !strings.Contains(prompt, `"role":"user"`) || !strings.Contains(prompt, "Что в файле проекта?") {
-		t.Fatalf("the question is not the user input: %q", prompt)
+	if !strings.Contains(document, `"user"`) || !strings.Contains(document, "Что в файле проекта?") {
+		t.Fatalf("the question is not the user input: %q", document)
 	}
-	if !strings.Contains(prompt, `"type":"function"`) || !strings.Contains(prompt, `"name":"read"`) {
-		t.Fatalf("the tools array does not describe the functions: %q", prompt)
+	if !strings.Contains(document, "function") || !strings.Contains(document, `"read"`) {
+		t.Fatalf("the tools array does not describe the functions: %q", document)
 	}
 }
 
