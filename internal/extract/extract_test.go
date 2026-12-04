@@ -79,3 +79,22 @@ func TestAPageThatIsStillThinkingHasNoAnswer(t *testing.T) {
 		t.Fatalf("strategy = %q, want none", result.Strategy)
 	}
 }
+
+// Google sometimes declines one particular question ("Не удается дать ответ на
+// этот поисковый запрос"). That is not a provider failure and must be visible.
+func TestRefusalIsRecognised(t *testing.T) {
+	selectors := DefaultSelectors()
+	phrase, refused := Refusal("Не удается дать ответ на этот поисковый запрос. Попробуйте спросить что-нибудь другое.", selectors)
+	if !refused {
+		t.Fatal("the Russian refusal was not recognised")
+	}
+	if phrase == "" {
+		t.Fatal("the refusal phrase is empty")
+	}
+	if _, refused := Refusal("OK", selectors); refused {
+		t.Fatal("an ordinary answer must not look like a refusal")
+	}
+	if _, refused := Refusal("Can't answer this search query. Try asking something else.", selectors); !refused {
+		t.Fatal("the English refusal was not recognised")
+	}
+}

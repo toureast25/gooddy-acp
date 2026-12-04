@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"regexp"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ import (
 
 	"gooddy-acp/internal/acp"
 	"gooddy-acp/internal/aimode"
+	"gooddy-acp/internal/extract"
 	"gooddy-acp/internal/jsonx"
 	"gooddy-acp/internal/modes"
 	"gooddy-acp/internal/prompts"
@@ -469,6 +471,70 @@ func turnFailureText(err error) string {
 	return "Google AI Mode did not answer this turn: " + err.Error()
 }
 
+// refusalText explains a refusal instead of leaving an empty answer. When part
+// of the answer was already streamed, it says so: the flow really was cut.
+func refusalText(phrase string, interrupted bool) string {
+	head := "Google AI Mode отказался отвечать на этот вопрос."
+	if interrupted {
+		head = "Google AI Mode начал отвечать и прервал ответ, отказавшись продолжать этот вопрос."
+	}
+	return head + "\n\nОтвет Google: «" + phrase + "»\n\n" +
+		"Что помогает: задать вопрос целиком, с предметом разговора и форматом ответа " +
+		"(контекст → роль и цель → ограничения → формат). Например, вместо «про что он?» — " +
+		"«О чём этот файл инструкции? Перечисли три главных пункта списком».\n" +
+		"Автоматический контекст к каждому вопросу включается GOODDY_ASK_CONTEXT=1 (по умолчанию включён)."
+}
+
+// askContextValues describes where the provider runs: Google answers a
+// self-contained question better than a bare pronoun, and the person can see
+// what was actually sent when an answer looks off.
+func askContextValues(prompt string) map[string]any {
+	folder, err := os.Getwd()
+	if err != nil {
+		folder = "unknown"
+	}
+	harness := "Coddy"
+	if strings.TrimSpace(os.Getenv("CODDY_HOME")) == "" {
+		harness = "unknown ACP client"
+	}
+	return map[string]any{
+		"folder":   folder,
+		"project":  filepath.Base(folder),
+		"runtime":  runtime.Version() + " " + runtime.GOOS + "/" + runtime.GOARCH,
+		"harness":  harness,
+		"question": prompt,
+	}
+}
+
+// withAskContext frames the question with the environment, using the template
+// from the prompts config so it is editable like every other prompt.
+// GOODDY_ASK_CONTEXT=0 turns it off.
+func withAskContext(promptSet prompts.Set, prompt string) string {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("GOODDY_ASK_CONTEXT"))) {
+	case "0", "false", "off", "no":
+		return prompt
+	}
+	template := promptSet.Text("askContext")
+	if strings.TrimSpace(template) == "" {
+		return prompt
+	}
+	return prompts.Render(template, askContextValues(prompt))
+}
+
+// dialogueLinkText is the trailing link to the Google dialogue. The provider
+// builds it itself, so the person can open the original conversation in a
+// browser; nothing is asked from Google for it.
+func dialogueLinkText(promptSet prompts.Set, url string) string {
+	if strings.TrimSpace(url) == "" {
+		return ""
+	}
+	template := promptSet.Text("dialogueLink")
+	if strings.TrimSpace(template) == "" {
+		return ""
+	}
+	return prompts.Render(template, map[string]any{"url": url})
+}
+
 func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error) {
 	if s == nil {
 		return nil, acp.Errorf(-32002, "Unknown session")
@@ -575,8 +641,24 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 		if round > 0 {
 			turnPrompt = promptSet.Text("toolResults")
 		}
+		if round == 0 {
+			turnPrompt = withAskContext(promptSet, turnPrompt)
+			if len(roundAttachments) > 0 {
+				// The prompt, the tool manifest and the session state travel as
+				// attachments. They must be read as provider material, not as
+				// the user's project: otherwise a question about a project file
+				// is answered from gooddy-tools.json instead of the file.
+				if note := promptSet.Text("systemAttachments"); strings.TrimSpace(note) != "" {
+					turnPrompt = note + "\n\n" + turnPrompt
+				}
+			}
+		}
 
+		streamedAny := false
 		answer, err := driver.Prompt(runCtx, turnPrompt, roundAttachments, func(delta string) {
+			if strings.TrimSpace(delta) != "" {
+				streamedAny = true
+			}
 			emit(filter.Push(delta))
 		})
 		if err != nil {
@@ -591,6 +673,14 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 			return map[string]any{"stopReason": "end_turn"}, nil
 		}
 		emit(filter.Finish())
+		if phrase, refused := extract.Refusal(answer.Answer, extract.DefaultSelectors()); refused {
+			// Google declined this particular question. The turn still ends
+			// normally so the dialogue stays in Coddy, and the person sees why
+			// the answer is missing instead of an empty message.
+			emit("\n\n" + refusalText(phrase, streamedAny))
+			emit(dialogueLinkText(promptSet, answer.URL))
+			return map[string]any{"stopReason": "end_turn"}, nil
+		}
 		if len(updates) > 0 && len(roundAttachments) > 0 {
 			for name, fingerprint := range pack.fingerprints {
 				applied[name] = fingerprint
@@ -615,6 +705,7 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 				s.history = append(s.history, map[string]any{"user": text, "assistant": answer.Answer})
 				s.mu.Unlock()
 			}
+			emit(dialogueLinkText(promptSet, answer.URL))
 			return map[string]any{"stopReason": "end_turn"}, nil
 		}
 		if !a.anyCallAllowed(s, toolList, calls) {

@@ -113,6 +113,19 @@ func Blocked(pageText string, selectors Selectors) bool {
 	return selectors.BlockedPattern.MatchString(pageText)
 }
 
+// Refusal reports whether the answer is Google declining this particular query,
+// and returns the phrase it used. A refusal is not a provider failure: the turn
+// completed, Google simply would not answer what was asked.
+func Refusal(answerText string, selectors Selectors) (string, bool) {
+	lowered := strings.ToLower(answerText)
+	for _, phrase := range refusalTexts {
+		if strings.Contains(lowered, phrase) {
+			return phrase, true
+		}
+	}
+	return "", false
+}
+
 // Complete reports whether the answer block is finished, by the footer Google
 // appends to a ready answer.
 func Complete(pageText string, selectors Selectors) bool {

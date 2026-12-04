@@ -31,6 +31,15 @@ var (
 		"unusual traffic", "система обнаружила необычный трафик", "captcha",
 		"подтвердите, что вы не робот",
 	}
+	// Google declines an individual query when it looks unanswerable on its own,
+	// usually a short question without a subject ("про что он?"). This is not a
+	// bot check: the same page answers a self-contained question normally.
+	refusalTexts = []string{
+		"не удается дать ответ", "не удаётся дать ответ", "не могу дать ответ",
+		"попробуйте спросить что-нибудь другое",
+		"can't answer this search", "cannot answer this search",
+		"try asking something else", "i can't help with that", "i cannot help with that",
+	}
 )
 
 // DefaultSelectors returns the same selectors and locale patterns the Node

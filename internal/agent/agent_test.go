@@ -26,6 +26,7 @@ type fakeDriver struct {
 	blocked     chan struct{}
 	finished    chan struct{}
 	promptErr   error
+	url         string
 }
 
 func (d *fakeDriver) Prompt(ctx context.Context, prompt string, attachments []aimode.Attachment, onChunk func(string)) (aimode.Result, error) {
@@ -49,7 +50,7 @@ func (d *fakeDriver) Prompt(ctx context.Context, prompt string, attachments []ai
 	if d.finished != nil {
 		close(d.finished)
 	}
-	return aimode.Result{Answer: answer, Strategy: "primary", Complete: true}, nil
+	return aimode.Result{Answer: answer, Strategy: "primary", Complete: true, URL: d.url}, nil
 }
 
 func (d *fakeDriver) Close() error {
@@ -217,7 +218,7 @@ func TestPromptStreamsChunksAndReturnsEndTurn(t *testing.T) {
 	if jsonx.String(jsonx.Field(result, "stopReason")) != "end_turn" {
 		t.Fatalf("result = %v", result)
 	}
-	if len(driver.prompts) != 1 || driver.prompts[0] != "Reply with OK" {
+	if len(driver.prompts) != 1 || !strings.Contains(driver.prompts[0], "Reply with OK") {
 		t.Fatalf("prompts = %v", driver.prompts)
 	}
 	var streamed strings.Builder
@@ -245,8 +246,12 @@ func TestTurnContextIsStrippedBeforeSending(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if driver.prompts[0] != "Hello\n\nWorld" && driver.prompts[0] != "Hello\nWorld" {
-		t.Fatalf("prompt = %q", driver.prompts[0])
+	prompt := driver.prompts[0]
+	if !strings.Contains(prompt, "Hello") || !strings.Contains(prompt, "World") {
+		t.Fatalf("prompt = %q", prompt)
+	}
+	if strings.Contains(prompt, "secret context") {
+		t.Fatalf("the turn context leaked into the prompt: %q", prompt)
 	}
 }
 
@@ -503,5 +508,88 @@ func TestTurnFailureKeepsTheDialogueInsteadOfFailingTheRequest(t *testing.T) {
 	}
 	if !strings.Contains(streamed.String(), "DevTools port") {
 		t.Fatalf("the reason is missing: %q", streamed.String())
+	}
+}
+
+// Google refusing a question is not a failure: the turn ends normally and the
+// chat says why the answer is missing, so the dialogue stays in Coddy.
+func TestRefusalIsExplainedInsteadOfFailing(t *testing.T) {
+	driver := &fakeDriver{answer: "Не удается дать ответ на этот поисковый запрос. Попробуйте спросить что-нибудь другое."}
+	agent, capture := newAgent(t, &fakeFactory{driver: driver})
+	sessionID := newSession(t, agent)
+	result, err := agent.Request(context.Background(), "session/prompt", map[string]any{
+		"sessionId": sessionID,
+		"prompt":    []any{map[string]any{"type": "text", "text": "про что он?"}},
+	})
+	if err != nil {
+		t.Fatalf("a refusal must not fail the request: %v", err)
+	}
+	if got := jsonx.String(jsonx.Field(result, "stopReason")); got != "end_turn" {
+		t.Fatalf("stopReason = %q, want end_turn", got)
+	}
+	var streamed strings.Builder
+	for _, notification := range capture.notifications(t) {
+		params, _ := jsonx.Object(jsonx.Field(notification, "params"))
+		update, _ := jsonx.Object(params["update"])
+		if jsonx.String(update["sessionUpdate"]) != "agent_message_chunk" {
+			continue
+		}
+		content, _ := jsonx.Object(update["content"])
+		streamed.WriteString(jsonx.String(content["text"]))
+	}
+	if !strings.Contains(streamed.String(), "отказался") {
+		t.Fatalf("the refusal was not explained: %q", streamed.String())
+	}
+	if !strings.Contains(streamed.String(), "GOODDY_ASK_CONTEXT") {
+		t.Fatalf("the advice is missing: %q", streamed.String())
+	}
+}
+
+// The prompt, the tool manifest and the session state travel as attachments.
+// They must be marked as provider material, or a question about a project file
+// is answered from gooddy-tools.json instead of the file itself.
+func TestSystemAttachmentsAreMarkedAsProviderMaterial(t *testing.T) {
+	driver := &fakeDriver{answer: "OK"}
+	agent, _ := newAgent(t, &fakeFactory{driver: driver})
+	sessionID := newSession(t, agent)
+	if _, err := agent.Request(context.Background(), "session/prompt", map[string]any{
+		"sessionId": sessionID,
+		"prompt":    []any{map[string]any{"type": "text", "text": "Что в файле проекта?"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	prompt := driver.prompts[0]
+	if !strings.Contains(prompt, "СИСТЕМНЫЕ") {
+		t.Fatalf("the system note is missing: %q", prompt)
+	}
+	if !strings.Contains(prompt, "gooddy-tools.json") {
+		t.Fatalf("the note does not name the tool manifest: %q", prompt)
+	}
+}
+
+// The dialogue link is built by the provider, not asked from Google: the person
+// can open the original conversation in a browser.
+func TestDialogueLinkIsAppendedToTheAnswer(t *testing.T) {
+	driver := &fakeDriver{answer: "OK", url: "https://www.google.com/aimode?q=test"}
+	agent, capture := newAgent(t, &fakeFactory{driver: driver})
+	sessionID := newSession(t, agent)
+	if _, err := agent.Request(context.Background(), "session/prompt", map[string]any{
+		"sessionId": sessionID,
+		"prompt":    []any{map[string]any{"type": "text", "text": "привет"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var streamed strings.Builder
+	for _, notification := range capture.notifications(t) {
+		params, _ := jsonx.Object(jsonx.Field(notification, "params"))
+		update, _ := jsonx.Object(params["update"])
+		if jsonx.String(update["sessionUpdate"]) != "agent_message_chunk" {
+			continue
+		}
+		content, _ := jsonx.Object(update["content"])
+		streamed.WriteString(jsonx.String(content["text"]))
+	}
+	if !strings.Contains(streamed.String(), "https://www.google.com/aimode?q=test") {
+		t.Fatalf("the dialogue link is missing: %q", streamed.String())
 	}
 }
