@@ -462,6 +462,13 @@ func (a *Agent) requireSession(params any) (*session, error) {
 
 // runPrompt is one Coddy turn: it builds the tool manifest, runs the AI Mode
 // rounds, executes requested tools and reports their progress over ACP.
+// turnFailureText is what the person sees when the browser or Google fails in
+// the middle of a turn. It is streamed like an answer, so it stays in the
+// session history and the dialogue is not rolled back.
+func turnFailureText(err error) string {
+	return "Google AI Mode did not answer this turn: " + err.Error()
+}
+
 func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error) {
 	if s == nil {
 		return nil, acp.Errorf(-32002, "Unknown session")
@@ -509,7 +516,15 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 
 	driver, err := a.driverFor(runCtx, s)
 	if err != nil {
-		return nil, acp.Errorf(-32603, "%s", err.Error())
+		// The user message is already in Coddy, so a browser that cannot start
+		// must not fail the request: the reason is streamed as the answer and
+		// the turn ends normally, which keeps the dialogue instead of rolling it
+		// back to the original message.
+		a.update(s.id, map[string]any{
+			"sessionUpdate": "agent_message_chunk",
+			"content":       map[string]any{"type": "text", "text": turnFailureText(err)},
+		})
+		return map[string]any{"stopReason": "end_turn"}, nil
 	}
 
 	modeConfig, ok := modes.Read(a.config.ModesPath)[mode]
@@ -568,7 +583,12 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 			if runCtx.Err() != nil {
 				return map[string]any{"stopReason": "cancelled"}, nil
 			}
-			return nil, acp.Errorf(-32603, "%s", err.Error())
+			// Same rule as above: a failure in the middle of a turn is part of
+			// the answer, not a failed request. A JSON-RPC error would make
+			// Coddy drop the whole turn and lose what was already said.
+			emit(filter.Finish())
+			emit("\n\n" + turnFailureText(err))
+			return map[string]any{"stopReason": "end_turn"}, nil
 		}
 		emit(filter.Finish())
 		if len(updates) > 0 && len(roundAttachments) > 0 {

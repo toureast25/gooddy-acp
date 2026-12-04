@@ -44,6 +44,12 @@ func main() {
 		runInspect(os.Args[2:])
 	case "setup":
 		runSetup(os.Args[2:])
+	case "doctor":
+		runDoctor(os.Args[2:])
+	case "recover":
+		runRecover(os.Args[2:])
+	case "runtime":
+		runRuntime(os.Args[2:])
 	case "chrome":
 		if path := chrome.FindExecutable(); path != "" {
 			fmt.Println(path)
@@ -406,5 +412,5 @@ func runSetup(args []string) {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: gooddy [acp] | version | chrome | extract <file.html> | cdp [port] | ask [--port=N] [--url=URL] [--timeout=2m] [--poll=500ms] <prompt>")
+	fmt.Fprintln(os.Stderr, "usage: gooddy [acp] | version | chrome | extract <file.html> | cdp [port] | ask [--port=N] [--url=URL] [--timeout=2m] [--poll=500ms] <prompt> | inspect [--save[=path]] [--question=...] | setup [--dry-run] [--config=path] | doctor | recover [--key=...] | runtime")
 }

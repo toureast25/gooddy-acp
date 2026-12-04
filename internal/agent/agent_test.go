@@ -25,6 +25,7 @@ type fakeDriver struct {
 	closeMu     sync.Mutex
 	blocked     chan struct{}
 	finished    chan struct{}
+	promptErr   error
 }
 
 func (d *fakeDriver) Prompt(ctx context.Context, prompt string, attachments []aimode.Attachment, onChunk func(string)) (aimode.Result, error) {
@@ -33,6 +34,9 @@ func (d *fakeDriver) Prompt(ctx context.Context, prompt string, attachments []ai
 	if d.waitCtx {
 		<-ctx.Done()
 		return aimode.Result{}, ctx.Err()
+	}
+	if d.promptErr != nil {
+		return aimode.Result{}, d.promptErr
 	}
 	for _, chunk := range d.onChunk {
 		onChunk(chunk)
@@ -421,13 +425,31 @@ func TestCloseSessionClosesTheDriverAndForgetsIt(t *testing.T) {
 	}
 }
 
-func TestBrowserErrorsBecomeRpcErrors(t *testing.T) {
-	agent, _ := newAgent(t, &fakeFactory{err: errors.New("Chrome did not open the DevTools port")})
+// A browser that cannot start used to become a JSON-RPC error, which makes
+// Coddy drop the whole turn and roll the dialogue back to the user message. The
+// reason is streamed as the answer instead and the turn ends normally.
+func TestBrowserStartFailureIsStreamedNotFailed(t *testing.T) {
+	agent, capture := newAgent(t, &fakeFactory{err: errors.New("Chrome did not open the DevTools port")})
 	sessionID := newSession(t, agent)
-	_, err := agent.Request(context.Background(), "session/prompt", map[string]any{"sessionId": sessionID, "prompt": "hi"})
-	rpcError, ok := err.(*acp.Error)
-	if !ok || rpcError.Code != -32603 || !strings.Contains(rpcError.Message, "DevTools port") {
-		t.Fatalf("err = %v", err)
+	result, err := agent.Request(context.Background(), "session/prompt", map[string]any{"sessionId": sessionID, "prompt": "hi"})
+	if err != nil {
+		t.Fatalf("a browser failure must not fail the request: %v", err)
+	}
+	if got := jsonx.String(jsonx.Field(result, "stopReason")); got != "end_turn" {
+		t.Fatalf("stopReason = %q, want end_turn", got)
+	}
+	var streamed strings.Builder
+	for _, notification := range capture.notifications(t) {
+		params, _ := jsonx.Object(jsonx.Field(notification, "params"))
+		update, _ := jsonx.Object(params["update"])
+		if jsonx.String(update["sessionUpdate"]) != "agent_message_chunk" {
+			continue
+		}
+		content, _ := jsonx.Object(update["content"])
+		streamed.WriteString(jsonx.String(content["text"]))
+	}
+	if !strings.Contains(streamed.String(), "DevTools port") {
+		t.Fatalf("the reason was not streamed: %q", streamed.String())
 	}
 }
 
@@ -446,5 +468,40 @@ func TestLoadReusesAnExistingSession(t *testing.T) {
 	agent.mu.Unlock()
 	if count != 1 {
 		t.Fatalf("sessions = %d", count)
+	}
+}
+
+// A failure in the middle of a turn must reach the person as part of the
+// answer: a JSON-RPC error would make Coddy drop the turn and roll the dialogue
+// back to the user message.
+func TestTurnFailureKeepsTheDialogueInsteadOfFailingTheRequest(t *testing.T) {
+	driver := &fakeDriver{promptErr: errors.New("chrome did not open the DevTools port 9222")}
+	agent, capture := newAgent(t, &fakeFactory{driver: driver})
+	sessionID := newSession(t, agent)
+	result, err := agent.Request(context.Background(), "session/prompt", map[string]any{
+		"sessionId": sessionID,
+		"prompt":    []any{map[string]any{"type": "text", "text": "Hello"}},
+	})
+	if err != nil {
+		t.Fatalf("a mid-turn failure must not fail the request: %v", err)
+	}
+	if got := jsonx.String(jsonx.Field(result, "stopReason")); got != "end_turn" {
+		t.Fatalf("stopReason = %q, want end_turn", got)
+	}
+	var streamed strings.Builder
+	for _, notification := range capture.notifications(t) {
+		params, _ := jsonx.Object(jsonx.Field(notification, "params"))
+		update, _ := jsonx.Object(params["update"])
+		if jsonx.String(update["sessionUpdate"]) != "agent_message_chunk" {
+			continue
+		}
+		content, _ := jsonx.Object(update["content"])
+		streamed.WriteString(jsonx.String(content["text"]))
+	}
+	if !strings.Contains(streamed.String(), "did not answer this turn") {
+		t.Fatalf("the failure was not streamed: %q", streamed.String())
+	}
+	if !strings.Contains(streamed.String(), "DevTools port") {
+		t.Fatalf("the reason is missing: %q", streamed.String())
 	}
 }
