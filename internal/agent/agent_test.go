@@ -565,6 +565,17 @@ func TestSystemAttachmentsAreMarkedAsProviderMaterial(t *testing.T) {
 	if !strings.Contains(prompt, "gooddy-tools.json") {
 		t.Fatalf("the note does not name the tool manifest: %q", prompt)
 	}
+	for _, block := range []string{"<role>", "<instructions>", "<constraints>", "<context>", "<tools>", "<input>"} {
+		if !strings.Contains(prompt, block) {
+			t.Fatalf("the prompt is missing the %s block: %q", block, prompt)
+		}
+	}
+	if !strings.Contains(prompt, `"role":"user"`) || !strings.Contains(prompt, "Что в файле проекта?") {
+		t.Fatalf("the question is not the user input: %q", prompt)
+	}
+	if !strings.Contains(prompt, `"type":"function"`) || !strings.Contains(prompt, `"name":"read"`) {
+		t.Fatalf("the tools array does not describe the functions: %q", prompt)
+	}
 }
 
 // The dialogue link is built by the provider, not asked from Google: the person

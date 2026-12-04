@@ -10,7 +10,6 @@ import (
 
 	"gooddy-acp/internal/aimode"
 	"gooddy-acp/internal/jsonx"
-	"gooddy-acp/internal/prompts"
 	"gooddy-acp/internal/tools"
 )
 
@@ -40,7 +39,7 @@ func TestPromptExecutesAToolAndFeedsResultsBack(t *testing.T) {
 	if len(driver.prompts) != 2 {
 		t.Fatalf("prompts = %v", driver.prompts)
 	}
-	if driver.prompts[1] != prompts.Default().Text("toolResults") {
+	if !strings.Contains(driver.prompts[1], "function_call_output") || !strings.Contains(driver.prompts[1], `"call_id":"read"`) {
 		t.Fatalf("second prompt = %q", driver.prompts[1])
 	}
 	if !contains(attachmentNames(driver.attachments[0]), "gooddy-tools.json") {

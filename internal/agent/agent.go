@@ -506,11 +506,12 @@ func askContextValues(prompt string) map[string]any {
 	}
 }
 
-// withAskContext frames the turn as an OpenAI-style pair: a [system] part with
-// the environment, the tool manifest and the attachment note, and a [user] part
-// with the question. Templates come from the prompts config, so every block is
-// editable like any other prompt. GOODDY_ASK_CONTEXT=0 turns it off.
-func withAskContext(promptSet prompts.Set, prompt string, hasAttachments bool) string {
+// buildTurnPrompt renders the first round the way the OpenAI Responses API
+// describes it: instructions (system), input (the user message) and the tools
+// array of function definitions. Templates come from the prompts config, so
+// every block is editable like any other prompt. GOODDY_ASK_CONTEXT=0 turns the
+// envelope off and sends the question as it is.
+func buildTurnPrompt(promptSet prompts.Set, toolList []*tools.Tool, prompt string, hasAttachments bool) string {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("GOODDY_ASK_CONTEXT"))) {
 	case "0", "false", "off", "no":
 		return prompt
@@ -520,8 +521,43 @@ func withAskContext(promptSet prompts.Set, prompt string, hasAttachments bool) s
 		return prompt
 	}
 	values := askContextValues(prompt)
-	values["system"] = askSystemText(promptSet, values, hasAttachments)
+	values["role"] = promptSet.Text("askContextRole")
+	values["instructions"] = promptSet.Text("askContextInstructions")
+	values["constraints"] = promptSet.Text("askContextConstraints")
+	values["context"] = askSystemText(promptSet, values, hasAttachments)
+	values["input"] = encodeJSON([]any{map[string]any{"role": "user", "content": prompt}})
+	values["tools"] = encodeJSON(tools.Functions(toolList))
 	return prompts.Render(template, values)
+}
+
+// buildToolOutputPrompt renders the follow-up round as function_call_output
+// entries, each tied to its call_id, exactly like the Responses API asks for.
+func buildToolOutputPrompt(promptSet prompts.Set, results []tools.CallResult) string {
+	outputs := make([]any, 0, len(results))
+	for _, result := range results {
+		text := result.Text
+		if result.IsError {
+			text = "Error: " + text
+		}
+		outputs = append(outputs, map[string]any{
+			"type":    "function_call_output",
+			"call_id": result.Call.ID,
+			"output":  text,
+		})
+	}
+	template := promptSet.Text("toolCallOutput")
+	if strings.TrimSpace(template) == "" {
+		return promptSet.Text("toolResults")
+	}
+	return prompts.Render(template, map[string]any{"input": encodeJSON(outputs)})
+}
+
+func encodeJSON(value any) string {
+	data, err := jsonx.Encode(value)
+	if err != nil {
+		return ""
+	}
+	return string(data)
 }
 
 // askSystemText builds the [system] part. Everything the provider knows about
@@ -659,12 +695,11 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 		if round > 0 {
 			roundAttachments = append(roundAttachments, resultsAttachment(pending, round, promptSet))
 		}
-		turnPrompt := text
-		if round > 0 {
-			turnPrompt = promptSet.Text("toolResults")
-		}
+		var turnPrompt string
 		if round == 0 {
-			turnPrompt = withAskContext(promptSet, turnPrompt, len(roundAttachments) > 0)
+			turnPrompt = buildTurnPrompt(promptSet, toolList, text, len(roundAttachments) > 0)
+		} else {
+			turnPrompt = buildToolOutputPrompt(promptSet, pending)
 		}
 
 		streamedAny := false

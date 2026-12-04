@@ -42,6 +42,27 @@ type Tool struct {
 	Handler     func(ctx context.Context, args map[string]any) (Result, error)
 }
 
+// Functions renders the tool list the way the OpenAI Responses API expects it:
+// a `tools` array of function definitions with name, description and JSON
+// schema. Google receives it as text, but the shape is the one a model knows.
+func Functions(list []*Tool) []any {
+	functions := make([]any, 0, len(list))
+	for _, tool := range list {
+		schema := tool.Schema
+		if schema == nil {
+			schema = map[string]any{"type": "object", "properties": map[string]any{}}
+		}
+		functions = append(functions, map[string]any{
+			"type":        "function",
+			"name":        tool.ID,
+			"description": tool.Description,
+			"parameters":  schema,
+			"strict":      true,
+		})
+	}
+	return functions
+}
+
 var (
 	fencedCall     = regexp.MustCompile("(?is)```gooddy-tools\\s*\\r?\\n(.*?)```")
 	renderedHeader = regexp.MustCompile(`(?im)^[ \t]*gooddy-tools[ \t]*\r?\n`)
