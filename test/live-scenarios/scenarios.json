@@ -1,0 +1,35 @@
+[
+  {
+    "name": "tool-read",
+    "prompt": "Прочитай файл test/fixtures/google-aimode.html и перечисли значения атрибута data-subtree, которые в нём встречаются.",
+    "expect": ["aimc", "aimfl"],
+    "expectCalls": ["read"]
+  },
+  {
+    "name": "tool-grep",
+    "prompt": "Найди в проекте, в каком файле определена функция resolveNode, и назови путь к файлу.",
+    "expect": ["internal/runtime"],
+    "expectCalls": ["grep"]
+  },
+  {
+    "name": "tool-shell",
+    "prompt": "Выполни команду git log --oneline -1 в папке проекта и приведи её вывод дословно.",
+    "expect": ["Go-порт"],
+    "expectCalls": ["run_command"]
+  },
+  {
+    "name": "web-search",
+    "prompt": "Найди в интернете, какая сейчас погода во Владивостоке, и дай ссылку на источник.",
+    "expect": ["Владивосток"]
+  },
+  {
+    "name": "image-generation",
+    "prompt": "Сгенерируй изображение: синий круг на белом фоне.",
+    "expect": []
+  },
+  {
+    "name": "refusal-short",
+    "prompt": "про что он?",
+    "expect": []
+  }
+]

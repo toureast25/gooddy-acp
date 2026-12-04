@@ -550,7 +550,15 @@ func (b *Browser) submit(ctx context.Context, prompt string, onChunk func(string
 		if answer == "" || answer == baseline {
 			continue
 		}
-		done := snapshot.Complete || extract.Complete(snapshot.Text, b.config.Selectors) || (!snapshot.Generating && stable >= 2)
+		// Google marks the block complete even while text is still arriving, so a
+		// single stable poll is not enough: an early finish cuts the answer in the
+		// middle of a sentence. The footer is trusted after one stable poll, the
+		// "not generating" guess only after four.
+		// Only the footer counts as a real finish: Google sets data-complete on
+		// the container while the text is still growing, and trusting it cut
+		// answers after the first word.
+		finished := extract.Complete(snapshot.Text, b.config.Selectors)
+		done := finished || (!snapshot.Generating && stable >= 4)
 		if onChunk != nil && strings.HasPrefix(answer, streamed) && len(answer) > len(streamed) {
 			onChunk(answer[len(streamed):])
 			streamed = answer
@@ -565,7 +573,14 @@ func (b *Browser) submit(ctx context.Context, prompt string, onChunk func(string
 			if onChunk != nil && len(answer) > len(streamed) {
 				onChunk(answer[len(streamed):])
 			}
-			return Result{Answer: answer, Strategy: b.strategyOf(snapshot), Complete: true, URL: snapshot.URL}, nil
+			// The search URL starts a new conversation when it is opened, so the
+			// link is taken from the AI Mode sidebar: that address reopens this
+			// very dialogue.
+			url := snapshot.URL
+			if link := b.ConversationLink(); link != "" {
+				url = link
+			}
+			return Result{Answer: answer, Strategy: b.strategyOf(snapshot), Complete: true, URL: url}, nil
 		}
 	}
 	return Result{}, fmt.Errorf("Google AI Mode did not finish within %s (url=%s, input=%t, generating=%t, strategy=%s)",

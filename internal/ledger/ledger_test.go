@@ -72,3 +72,24 @@ func TestReadReportsAMissingFile(t *testing.T) {
 		t.Fatal("a missing ledger must be reported")
 	}
 }
+
+// The ledger key must survive compaction: it is built from the user's message
+// and the turn numbers, never from the request document.
+func TestKeyDependsOnTheMessageNotTheDocument(t *testing.T) {
+	first := Key("прочитай файл", 3, 0)
+	if first != Key("прочитай файл", 3, 0) {
+		t.Fatal("the same message must produce the same key")
+	}
+	if len(first) != 64 {
+		t.Fatalf("key length = %d, want a sha256 hex", len(first))
+	}
+	if Key("прочитай файл", 4, 0) == first {
+		t.Fatal("a different turn must produce a different key")
+	}
+	if Key("прочитай файл", 3, 1) == first {
+		t.Fatal("a different round must produce a different key")
+	}
+	if Key("другой текст", 3, 0) == first {
+		t.Fatal("a different message must produce a different key")
+	}
+}

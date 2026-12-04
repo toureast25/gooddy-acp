@@ -11,7 +11,9 @@ import (
 
 	"gooddy-acp/internal/acp"
 	"gooddy-acp/internal/aimode"
+	"gooddy-acp/internal/compaction"
 	"gooddy-acp/internal/jsonx"
+	"gooddy-acp/internal/prompts"
 )
 
 type fakeDriver struct {
@@ -567,10 +569,10 @@ func TestSystemAttachmentsAreMarkedAsProviderMaterial(t *testing.T) {
 		t.Fatalf("no request document: %v", attachmentNames(driver.attachments[0]))
 	}
 	document := string(request.Data)
-	if !strings.Contains(document, "системный манифест") {
+	if !strings.Contains(document, "Массив tools") {
 		t.Fatalf("the manifest note is missing from the request: %q", document)
 	}
-	if !strings.Contains(document, "gooddy-tools.json") {
+	if !strings.Contains(document, "gooddy-request.json") {
 		t.Fatalf("the note does not name the tool manifest: %q", document)
 	}
 	for _, field := range []string{`"instructions"`, `"context"`, `"tools"`, `"input"`} {
@@ -583,6 +585,26 @@ func TestSystemAttachmentsAreMarkedAsProviderMaterial(t *testing.T) {
 	}
 	if !strings.Contains(document, "function") || !strings.Contains(document, `"read"`) {
 		t.Fatalf("the tools array does not describe the functions: %q", document)
+	}
+}
+
+// Compaction keeps the document small: the older turns become a summary, the
+// recent ones stay as messages, and the input is always the current question.
+func TestRequestDocumentCarriesSummaryAndHistory(t *testing.T) {
+	compacted := compaction.Result{
+		Summary: "сжатая история прошлых ходов",
+		History: []map[string]any{{"user": "раньше", "assistant": "ответ"}},
+	}
+	document := buildRequestDocument(prompts.Default(), nil, "текущий вопрос", false, nil, compacted)
+	encoded, err := jsonx.Encode(document)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	text := string(encoded)
+	for _, want := range []string{`"summary"`, `"history"`, "сжатая история прошлых ходов", "текущий вопрос"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("document = %s", text)
+		}
 	}
 }
 

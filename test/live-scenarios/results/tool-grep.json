@@ -1,0 +1,30 @@
+{
+  "name": "tool-grep",
+  "prompt": "Найди в проекте, в каком файле определена функция resolveNode, и назови путь к файлу.",
+  "startedAt": "2026-12-04T02:54:58.914Z",
+  "chunks": [],
+  "toolCalls": [
+    {
+      "id": "gooddy_91a266456b0aa7c6",
+      "title": "grep",
+      "status": "pending"
+    }
+  ],
+  "notes": [],
+  "stopReason": "",
+  "error": "timeout: session/prompt",
+  "stderr": "",
+  "elapsedMs": 180090,
+  "answer": "",
+  "checks": [
+    {
+      "expected": "internal/runtime",
+      "ok": false
+    },
+    {
+      "call": "grep",
+      "ok": true
+    }
+  ],
+  "passed": false
+}

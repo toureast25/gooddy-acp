@@ -22,7 +22,7 @@ func TestDefaultKeepsReferenceText(t *testing.T) {
 			t.Fatalf("guidance for %s is empty", id)
 		}
 	}
-	if !strings.Contains(set.Text("toolResults"), "gooddy-tool-results") {
+	if !strings.Contains(set.Text("toolResults"), "gooddy-request.json") {
 		t.Fatalf("toolResults = %q", set.Text("toolResults"))
 	}
 }

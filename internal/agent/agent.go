@@ -22,6 +22,7 @@ import (
 
 	"gooddy-acp/internal/acp"
 	"gooddy-acp/internal/aimode"
+	"gooddy-acp/internal/compaction"
 	"gooddy-acp/internal/extract"
 	"gooddy-acp/internal/jsonx"
 	"gooddy-acp/internal/modes"
@@ -515,7 +516,7 @@ func askContextValues(prompt string) map[string]any {
 // context, the tools array and the input. On a tool round the input is the
 // function_call_output list — the second step of the Responses API — so the
 // provider sends one document instead of several attachments.
-func buildRequestDocument(promptSet prompts.Set, toolList []*tools.Tool, prompt string, hasAttachments bool, results []tools.CallResult) map[string]any {
+func buildRequestDocument(promptSet prompts.Set, toolList []*tools.Tool, prompt string, hasAttachments bool, results []tools.CallResult, compacted compaction.Result) map[string]any {
 	document := map[string]any{
 		"instructions": strings.Join([]string{
 			promptSet.Text("askContextRole"),
@@ -525,12 +526,43 @@ func buildRequestDocument(promptSet prompts.Set, toolList []*tools.Tool, prompt 
 		"context": askSystemText(promptSet, askContextValues(prompt), hasAttachments),
 		"tools":   tools.Functions(toolList),
 	}
+	// Compaction keeps the document small: the older turns become a summary, the
+	// recent ones stay as messages, and the input is always the current step.
+	if strings.TrimSpace(compacted.Summary) != "" {
+		document["summary"] = compacted.Summary
+	}
+	if len(compacted.History) > 0 {
+		// The codec encodes []any, not []map[string]any, so the turns are
+		// converted here; without this the whole document failed to encode.
+		history := make([]any, 0, len(compacted.History))
+		for _, turn := range compacted.History {
+			history = append(history, turn)
+		}
+		document["history"] = history
+	}
 	if len(results) > 0 {
 		document["input"] = toolOutputs(results)
 		return document
 	}
 	document["input"] = []any{map[string]any{"role": "user", "content": prompt}}
 	return document
+}
+
+// compactionSettings reads the thresholds from the environment. The defaults
+// match the Node provider: compaction on, 60k tokens, keep the last two turns.
+func compactionSettings() compaction.Settings {
+	settings := compaction.Settings{Enabled: true, ThresholdTokens: 60000, KeepRecent: 2}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("GOODDY_COMPACT_ENABLED"))) {
+	case "0", "false", "off", "no":
+		settings.Enabled = false
+	}
+	if value, err := strconv.Atoi(strings.TrimSpace(os.Getenv("GOODDY_COMPACT_THRESHOLD_TOKENS"))); err == nil && value > 0 {
+		settings.ThresholdTokens = value
+	}
+	if value, err := strconv.Atoi(strings.TrimSpace(os.Getenv("GOODDY_COMPACT_KEEP_RECENT"))); err == nil && value >= 0 {
+		settings.KeepRecent = value
+	}
+	return settings
 }
 
 // toolOutputs renders tool results the way the Responses API returns them:
@@ -559,6 +591,25 @@ func encodeJSON(value any) string {
 		return ""
 	}
 	return string(data)
+}
+
+// inlineResults repeats the tool results in the prompt in a short form. The
+// full payload stays in the request document, but a follow-up that only points
+// at a file sometimes stalls Google, and a self-contained prompt does not.
+func inlineResults(results []tools.CallResult) string {
+	lines := make([]string, 0, len(results))
+	for _, result := range results {
+		text := result.Text
+		if result.IsError {
+			text = "Error: " + text
+		}
+		text = strings.Join(strings.Fields(text), " ")
+		if len(text) > 600 {
+			text = text[:600] + "…"
+		}
+		lines = append(lines, "- "+result.Call.ID+": "+text)
+	}
+	return strings.Join(lines, "\n")
 }
 
 // askSystemText builds the [system] part. Everything the provider knows about
@@ -694,14 +745,21 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 		}
 		roundAttachments = append(roundAttachments, updates...)
 		var turnPrompt string
+		s.mu.Lock()
+		history := append([]map[string]any{}, s.history...)
+		s.mu.Unlock()
+		compacted := compaction.Apply(history, compactionSettings(), promptSet)
 		if round == 0 {
 			roundAttachments = append(roundAttachments, requestAttachment(
-				buildRequestDocument(promptSet, toolList, text, len(roundAttachments) > 0, nil)))
+				buildRequestDocument(promptSet, toolList, text, len(roundAttachments) > 0, nil, compacted)))
 			turnPrompt = text
 		} else {
 			roundAttachments = append(roundAttachments, requestAttachment(
-				buildRequestDocument(promptSet, toolList, "", false, pending)))
-			turnPrompt = promptSet.Text("toolResults")
+				buildRequestDocument(promptSet, toolList, "", false, pending, compacted)))
+			// The results are in the request document, but Google sometimes
+			// stalls on a follow-up that only points at a file, so the same
+			// results are repeated in the prompt in a short form.
+			turnPrompt = promptSet.Text("toolResults") + "\n\n" + inlineResults(pending)
 		}
 
 		streamedAny := false

@@ -4,6 +4,9 @@
 package ledger
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,6 +32,14 @@ type Entry struct {
 // Path is where the Node provider keeps its ledger.
 func Path(home string) string {
 	return filepath.Join(home, "gooddy", "message-ledger.jsonl")
+}
+
+// Key identifies one sent message. It is built from the user's own text and the
+// turn numbers, never from the request document, so compaction cannot change it
+// and a retry after compaction is still recognised as the same message.
+func Key(text string, turnIndex, round int) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%d", text, turnIndex, round)))
+	return hex.EncodeToString(sum[:])
 }
 
 // Read returns every entry, newest last. Broken lines are skipped: a ledger

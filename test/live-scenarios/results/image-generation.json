@@ -1,0 +1,21 @@
+{
+  "name": "image-generation",
+  "prompt": "Сгенерируй изображение: синий круг на белом фоне.",
+  "startedAt": "2026-12-04T02:47:36.282Z",
+  "chunks": [],
+  "toolCalls": [
+    {
+      "id": "gooddy_8191e75526928f5e",
+      "title": "write",
+      "status": "pending"
+    }
+  ],
+  "notes": [],
+  "stopReason": "",
+  "error": "timeout: session/prompt",
+  "stderr": "",
+  "elapsedMs": 180079,
+  "answer": "",
+  "checks": [],
+  "passed": false
+}

@@ -1,0 +1,23 @@
+{
+  "name": "web-search",
+  "prompt": "Найди в интернете, какая сейчас погода во Владивостоке, и дай ссылку на источник.",
+  "startedAt": "2026-12-04T02:58:06.473Z",
+  "chunks": [
+    "Сейчас во",
+    "\n\n[Открыть диалог в Google AI Mode](https://www.google.com/search?newwindow=1&sca_esv=f4d741dad6024c23&aep=11&prmd=ivns&sxsrf=AKL5yDi9j4U7EV3HMnXMspxlr8FlXqC9mg:1796353086180&source=lnms&sa=X&ved=2ahUKEwj50t7c4LiYAxV-IxAIHapvHckQ0pQJegQICRAF&q=%D0%9D%D0%B0%D0%B9%D0%B4%D0%B8%20%D0%B2%20%D0%B8%D0%BD%D1%82%D0%B5%D1%80%D0%BD%D0%B5%D1%82%D0%B5%2C%20%D0%BA%D0%B0%D0%BA%D0%B0%D1%8F%20%D1%81%D0%B5%D0%B9%D1%87%D0%B0%D1%81%20%D0%BF%D0%BE%D0%B3%D0%BE%D0%B4%D0%B0%20%D0%B2%D0%BE%20%D0%92%D0%BB%D0%B0%D0%B4%D0%B8%D0%B2%D0%BE%D1%81%D1%82%D0%BE%D0%BA%D0%B5%2C%20%D0%B8%20%D0%B4%D0%B0%D0%B9%20%D1%81%D1%81%D1%8B%D0%BB%D0%BA%D1%83%20%D0%BD%D0%B0%20%D0%B8%D1%81%D1%82%D0%BE%D1%87%D0%BD%D0%B8%D0%BA.)"
+  ],
+  "toolCalls": [],
+  "notes": [],
+  "stopReason": "end_turn",
+  "error": "",
+  "stderr": "",
+  "elapsedMs": 7023,
+  "answer": "Сейчас во\n\n[Открыть диалог в Google AI Mode](https://www.google.com/search?newwindow=1&sca_esv=f4d741dad6024c23&aep=11&prmd=ivns&sxsrf=AKL5yDi9j4U7EV3HMnXMspxlr8FlXqC9mg:1796353086180&source=lnms&sa=X&ved=2ahUKEwj50t7c4LiYAxV-IxAIHapvHckQ0pQJegQICRAF&q=%D0%9D%D0%B0%D0%B9%D0%B4%D0%B8%20%D0%B2%20%D0%B8%D0%BD%D1%82%D0%B5%D1%80%D0%BD%D0%B5%D1%82%D0%B5%2C%20%D0%BA%D0%B0%D0%BA%D0%B0%D1%8F%20%D1%81%D0%B5%D0%B9%D1%87%D0%B0%D1%81%20%D0%BF%D0%BE%D0%B3%D0%BE%D0%B4%D0%B0%20%D0%B2%D0%BE%20%D0%92%D0%BB%D0%B0%D0%B4%D0%B8%D0%B2%D0%BE%D1%81%D1%82%D0%BE%D0%BA%D0%B5%2C%20%D0%B8%20%D0%B4%D0%B0%D0%B9%20%D1%81%D1%81%D1%8B%D0%BB%D0%BA%D1%83%20%D0%BD%D0%B0%20%D0%B8%D1%81%D1%82%D0%BE%D1%87%D0%BD%D0%B8%D0%BA.)",
+  "checks": [
+    {
+      "expected": "Владивосток",
+      "ok": false
+    }
+  ],
+  "passed": false
+}

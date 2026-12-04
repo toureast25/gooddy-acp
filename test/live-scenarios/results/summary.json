@@ -1,0 +1,86 @@
+[
+  {
+    "name": "tool-read",
+    "passed": false,
+    "stopReason": "",
+    "error": "timeout: session/prompt",
+    "answer": "",
+    "checks": [
+      {
+        "expected": "aimc",
+        "ok": false
+      },
+      {
+        "expected": "aimfl",
+        "ok": false
+      },
+      {
+        "call": "read",
+        "ok": false
+      }
+    ]
+  },
+  {
+    "name": "tool-grep",
+    "passed": false,
+    "stopReason": "",
+    "error": "timeout: session/prompt",
+    "answer": "",
+    "checks": [
+      {
+        "expected": "internal/runtime",
+        "ok": false
+      },
+      {
+        "call": "grep",
+        "ok": true
+      }
+    ]
+  },
+  {
+    "name": "tool-shell",
+    "passed": false,
+    "stopReason": "end_turn",
+    "error": "",
+    "answer": "Не удается дать ответ на этот поисковый запрос. Поп��обуйте спросить что-нибудь другое.\n\nGoogle AI Mode начал отвечать и прервал ответ, отказавшись продолжать этот вопрос.\n\nОтвет Google: «не удается дать ответ»\n\nЧто помогает: задать вопрос целиком, с предметом разговора и форматом ответа (контекст → роль и цель → ограничения → формат). Например, вместо «про что он?» — «О чём этот файл инструкции? ",
+    "checks": [
+      {
+        "expected": "Go-порт",
+        "ok": false
+      },
+      {
+        "call": "run_command",
+        "ok": false
+      }
+    ]
+  },
+  {
+    "name": "web-search",
+    "passed": false,
+    "stopReason": "end_turn",
+    "error": "",
+    "answer": "Сейчас во\n\n[Открыть диалог в Google AI Mode](https://www.google.com/search?newwindow=1&sca_esv=f4d741dad6024c23&aep=11&prmd=ivns&sxsrf=AKL5yDjoGW_xCPVsKiZRtKzPS3sznFX-cg:1796352449215&source=lnms&sa=X&ved=2ahUKEwjBsoGt3riYAxWWJBAIHbttIjsQ0pQJegQICRAF&q=%D0%9D%D0%B0%D0%B9%D0%B4%D0%B8%20%D0%B2%20%D0%B8%D0%BD%D1%82%D0%B5%D1%80%D0%BD%D0%B5%D1%82%D0%B5%2C%20%D0%BA%D0%B0%D0%BA%D0%B0%D1%8F%20%D1%81%D0%B5",
+    "checks": [
+      {
+        "expected": "Владивосток",
+        "ok": false
+      }
+    ]
+  },
+  {
+    "name": "image-generation",
+    "passed": false,
+    "stopReason": "",
+    "error": "timeout: session/prompt",
+    "answer": "",
+    "checks": []
+  },
+  {
+    "name": "refusal-short",
+    "passed": true,
+    "stopReason": "end_turn",
+    "error": "",
+    "answer": "Не удается дать ответ на этот поисковый запрос. Поп��обуйте спросить что-нибудь другое.\n\nGoogle AI Mode начал отвечать и прервал ответ, отказавшись продолжать этот вопрос.\n\nОтвет Google: «не удается дать ответ»\n\nЧто помогает: задать вопрос целиком, с предметом разговора и форматом ответа (контекст → роль и цель → ограничения → формат). Например, вместо «про что он?» — «О чём этот файл инструкции? ",
+    "checks": []
+  }
+]
