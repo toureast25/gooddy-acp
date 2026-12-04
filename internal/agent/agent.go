@@ -506,10 +506,11 @@ func askContextValues(prompt string) map[string]any {
 	}
 }
 
-// withAskContext frames the question with the environment, using the template
-// from the prompts config so it is editable like every other prompt.
-// GOODDY_ASK_CONTEXT=0 turns it off.
-func withAskContext(promptSet prompts.Set, prompt string) string {
+// withAskContext frames the turn as an OpenAI-style pair: a [system] part with
+// the environment, the tool manifest and the attachment note, and a [user] part
+// with the question. Templates come from the prompts config, so every block is
+// editable like any other prompt. GOODDY_ASK_CONTEXT=0 turns it off.
+func withAskContext(promptSet prompts.Set, prompt string, hasAttachments bool) string {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("GOODDY_ASK_CONTEXT"))) {
 	case "0", "false", "off", "no":
 		return prompt
@@ -518,7 +519,28 @@ func withAskContext(promptSet prompts.Set, prompt string) string {
 	if strings.TrimSpace(template) == "" {
 		return prompt
 	}
-	return prompts.Render(template, askContextValues(prompt))
+	values := askContextValues(prompt)
+	values["system"] = askSystemText(promptSet, values, hasAttachments)
+	return prompts.Render(template, values)
+}
+
+// askSystemText builds the [system] part. Everything the provider knows about
+// itself lives here — the environment, the tool manifest and the attachments —
+// so the question itself stays the user's own words.
+func askSystemText(promptSet prompts.Set, values map[string]any, hasAttachments bool) string {
+	parts := make([]string, 0, 3)
+	if system := promptSet.Text("askContextSystem"); strings.TrimSpace(system) != "" {
+		parts = append(parts, prompts.Render(system, values))
+	}
+	if manifest := promptSet.Text("askContextTools"); strings.TrimSpace(manifest) != "" {
+		parts = append(parts, prompts.Render(manifest, values))
+	}
+	if hasAttachments {
+		if note := promptSet.Text("systemAttachments"); strings.TrimSpace(note) != "" {
+			parts = append(parts, prompts.Render(note, values))
+		}
+	}
+	return strings.Join(parts, "\n")
 }
 
 // dialogueLinkText is the trailing link to the Google dialogue. The provider
@@ -642,16 +664,7 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 			turnPrompt = promptSet.Text("toolResults")
 		}
 		if round == 0 {
-			turnPrompt = withAskContext(promptSet, turnPrompt)
-			if len(roundAttachments) > 0 {
-				// The prompt, the tool manifest and the session state travel as
-				// attachments. They must be read as provider material, not as
-				// the user's project: otherwise a question about a project file
-				// is answered from gooddy-tools.json instead of the file.
-				if note := promptSet.Text("systemAttachments"); strings.TrimSpace(note) != "" {
-					turnPrompt = note + "\n\n" + turnPrompt
-				}
-			}
+			turnPrompt = withAskContext(promptSet, turnPrompt, len(roundAttachments) > 0)
 		}
 
 		streamedAny := false
