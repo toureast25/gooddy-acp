@@ -48,3 +48,22 @@ func splitHistoryPrompt(text string) (history string, message string, ok bool) {
 func conversationAttachment(history string) aimode.Attachment {
 	return aimode.Attachment{Name: "coddy-conversation.md", Data: []byte(history)}
 }
+
+// transcriptFirstUser matches the first "## User" block of a compacted
+// transcript: the chat's first message, which is the title its Google thread
+// binding was saved with.
+var transcriptFirstUser = regexp.MustCompile(`(?m)^##[ \t]*(?:User|Пользователь)[ \t]*\r?\n([^\r\n]*)`)
+
+// firstTranscriptMessage is the first user message of a compacted transcript,
+// cut like a session title so it compares equal to a saved binding title.
+func firstTranscriptMessage(history string) string {
+	match := transcriptFirstUser.FindStringSubmatch(history)
+	if match == nil {
+		return ""
+	}
+	runes := []rune(strings.TrimSpace(match[1]))
+	if len(runes) > 100 {
+		runes = runes[:100]
+	}
+	return string(runes)
+}

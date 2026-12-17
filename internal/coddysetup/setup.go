@@ -15,14 +15,33 @@ type Options struct {
 	Command   string
 	Args      []string
 	CoddyHome string
+	// SummarizerPort is the loopback port of the provider's summary endpoint.
+	// Coddy skips an ACP model in its compaction chain, so the summary has to
+	// come from a model behind another provider: this one. Zero means the
+	// default port of the summarizer.
+	SummarizerPort int
 }
 
 // Result reports what Apply changed.
 type Result struct {
-	Source      string
-	ProviderSet bool
-	ModelSet    bool
+	Source          string
+	ProviderSet     bool
+	ModelSet        bool
+	CompactionSet   bool
+	CompactionModel string
 }
+
+const (
+	// summarizerProvider is the provider row Coddy asks for a summary. It is not
+	// a real upstream: api_base points at the loopback endpoint of this binary.
+	summarizerProvider = "gooddy-local"
+	// summarizerModel is the model id that endpoint advertises.
+	summarizerModel = "gooddy-ai-mode"
+	// defaultSummarizerPort matches summarizer.DefaultPort.
+	defaultSummarizerPort = 47654
+	// summarizerContextWindow matches summarizer.ContextWindow.
+	summarizerContextWindow = 128000
+)
 
 // Apply rewrites the gooddy provider block and the model entry, keeping every
 // other provider, model and comment untouched. It is idempotent.
@@ -38,11 +57,31 @@ func Apply(source string, options Options) (Result, error) {
 	lines, changed = replaceEntry(lines, "models", "  - model: gooddy/google-ai-mode", modelBlock)
 	modelSet := changed
 
+	port := options.SummarizerPort
+	if port <= 0 {
+		port = defaultSummarizerPort
+	}
+	lines, changed = replaceEntry(lines, "providers", "  - name: "+summarizerProvider, renderSummarizerProvider(port))
+	providerSet = providerSet || changed
+
+	compactionModel := summarizerProvider + "/" + summarizerModel
+	lines, changed = replaceEntry(lines, "models", "  - model: "+compactionModel, renderSummarizerModel())
+	modelSet = modelSet || changed
+
+	lines, changed = setSectionKey(lines, "compaction", "model", compactionModel, []string{"  enable: true"})
+	compactionSet := changed
+
 	// Exactly one trailing newline, so replacing the last entry of a section and
 	// appending a new one produce the same bytes: the second apply must not
 	// change the file.
 	text := strings.TrimRight(strings.Join(lines, "\n"), "\n") + "\n"
-	return Result{Source: text, ProviderSet: providerSet, ModelSet: modelSet}, nil
+	return Result{
+		Source:          text,
+		ProviderSet:     providerSet,
+		ModelSet:        modelSet,
+		CompactionSet:   compactionSet,
+		CompactionModel: compactionModel,
+	}, nil
 }
 
 // Write applies Apply to a config file, keeps a .bak copy and replaces the file
@@ -187,6 +226,54 @@ func renderModel() string {
 		// Coddy's native image generation needs an OpenAI or codex provider; on
 		// ACP it answers 400, so the entry must not ask for it.
 		"    image_generation: false"
+}
+
+// renderSummarizerProvider is the row that points Coddy's compaction at the
+// loopback endpoint of this binary. It is an ordinary OpenAI-compatible
+// provider, which is exactly why Coddy accepts it as a summarizer.
+func renderSummarizerProvider(port int) string {
+	return "  - name: " + summarizerProvider + "\n" +
+		"    type: openai\n" +
+		"    api_base: " + fmt.Sprintf("http://127.0.0.1:%d/v1", port) + "\n" +
+		"    api_key: " + summarizerProvider
+}
+
+func renderSummarizerModel() string {
+	return "  - model: " + summarizerProvider + "/" + summarizerModel + "\n" +
+		fmt.Sprintf("    max_context_tokens: %d\n", summarizerContextWindow) +
+		"    image_generation: false"
+}
+
+// setSectionKey writes one key inside a top-level section, creating the section
+// with the given defaults when it is absent. Every other key of the section
+// keeps its value: the person's auto_enable, threshold_percent and the rest
+// must survive setup.
+func setSectionKey(lines []string, section, key, value string, defaults []string) ([]string, bool) {
+	rendered := "  " + key + ": " + value
+	start, end := sectionBounds(lines, section)
+	if start < 0 {
+		if len(lines) > 0 && lines[len(lines)-1] != "" {
+			lines = append(lines, "")
+		}
+		lines = append(lines, section+":")
+		lines = append(lines, defaults...)
+		lines = append(lines, rendered)
+		lines = append(lines, "")
+		return lines, true
+	}
+	for index := start + 1; index < end; index++ {
+		if strings.HasPrefix(strings.TrimSpace(lines[index]), key+":") {
+			set := append([]string{}, lines[:index]...)
+			set = append(set, rendered)
+			set = append(set, lines[index+1:]...)
+			return set, true
+		}
+	}
+	merged := make([]string, 0, len(lines)+1)
+	merged = append(merged, lines[:start+1]...)
+	merged = append(merged, rendered)
+	merged = append(merged, lines[start+1:]...)
+	return merged, true
 }
 
 func quote(value string) string {

@@ -17,6 +17,11 @@ ACP-провайдер для Coddy: даёт модель `gooddy/google-ai-mod
   вопрос, MCP (stdio и HTTP).
 - Системный промпт Coddy, компакция контекста, ledger сообщений и восстановление
   ответа из Google без повторной отправки.
+- Сжатие контекста Coddy: кнопка «Сжать сейчас» и `/compact` на сессии
+  `gooddy/google-ai-mode` работают, потому что сам провайдер поднимает на
+  `127.0.0.1` OpenAI-совместимый суммаризатор. Сводку пишет Google AI Mode по
+  инструкции Coddy, а продолжение уходит в новый диалог Google AI Mode: старая
+  привязка треда удаляется.
 - Драйвер только `cdp`: Chrome запускается сам (headless по умолчанию) или
   используется уже открытый на DevTools-порту.
 
@@ -56,8 +61,30 @@ go build -o dist\gooddy.exe .\cmd\gooddy
 | `gooddy.exe inspect [вопрос]` | снять реальную структуру страницы ответа (диагностика разметки) |
 | `gooddy.exe inspect --save` | обновить фикстуру `test/fixtures/google-aimode.html` |
 | `gooddy.exe recover` | восстановить ответ из Google по ledger сообщений |
+| `gooddy.exe summarizer [--port=N]` | поднять OpenAI-совместимый суммаризатор для сжатия контекста Coddy |
 | `gooddy.exe runtime` | показать путь к бинарнику и версию Go |
 | `gooddy.exe acp` | запустить ACP-сервер; так его запускает Coddy |
+
+## Сжатие контекста
+
+Coddy пропускает модель типа `acp` в цепочке суммаризаторов и требует
+`compaction.model` с моделью другого провайдера. Поэтому `gooddy.exe setup`
+прописывает в `config.yaml` провайдера `gooddy-local` (`type: openai`,
+`api_base: http://127.0.0.1:47654/v1`) и `compaction.model:
+gooddy-local/gooddy-ai-mode`.
+
+- Кнопка «Сжать сейчас» и `/compact` отправляют Coddy-инструкцию сжатия в этот
+  endpoint; `gooddy summarizer` передаёт её в Google AI Mode и возвращает
+  сводку.
+- Coddy начинает новую ACP-сессию и присылает сжатый транскрипт её первым
+  промптом. Провайдер открывает новый диалог Google AI Mode, прикладывает
+  транскрипт файлом `coddy-conversation.md`, а привязку старого треда удаляет.
+- Команда `/compact` внутри ACP-сессии делает то же самое своими силами:
+  просит сводку у Google по инструкции Coddy, переносит сводку и последние ходы
+  в новый тред и сообщает об этом в чат.
+- Если процесс агента не запущен (Coddy перезапущен, простой), endpoint держит
+  отдельный процесс `gooddy.exe summarizer`; `gooddy.exe doctor` показывает,
+  отвечает ли порт и задан ли `compaction.model`.
 
 ## Тесты
 

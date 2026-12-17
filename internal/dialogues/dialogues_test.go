@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNormalizeURL(t *testing.T) {
@@ -117,5 +118,102 @@ func TestBrokenFileIsTreatedAsEmpty(t *testing.T) {
 	}
 	if _, ok := Load(file, "sess_a"); ok {
 		t.Fatal("a broken store must not resolve a session")
+	}
+}
+
+func TestDeleteRemovesOneBinding(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "gooddy-sessions.json")
+	first := "https://www.google.com/search?q=one&udm=50&mtid=a&mstk=b"
+	second := "https://www.google.com/search?q=two&udm=50&mtid=c&mstk=d"
+	for id, thread := range map[string]string{"sess_a": first, "sess_b": second} {
+		if saved, _, err := Save(file, id, thread, "вопрос"); err != nil || !saved {
+			t.Fatalf("seed %s: %t %v", id, saved, err)
+		}
+	}
+	removed, err := Delete(file, "sess_a")
+	if err != nil || !removed {
+		t.Fatalf("Delete = %t %v", removed, err)
+	}
+	if _, ok := Load(file, "sess_a"); ok {
+		t.Fatal("the deleted binding is still there")
+	}
+	if _, ok := Load(file, "sess_b"); !ok {
+		t.Fatal("the neighbouring binding was deleted too")
+	}
+	if again, err := Delete(file, "sess_a"); err != nil || again {
+		t.Fatalf("Delete of a missing binding = %t %v", again, err)
+	}
+}
+
+// A compaction hands the chat's transcript to a fresh ACP session. The thread
+// of the session Coddy abandoned must go, and it is found by the title the
+// chat's first message gave it.
+func TestSupersedeDeletesTheReplacedThreadOfTheSameChat(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "gooddy-sessions.json")
+	old := "https://www.google.com/search?q=old&udm=50&mtid=a&mstk=b"
+	neighbour := "https://www.google.com/search?q=other&udm=50&mtid=c&mstk=d"
+	if saved, _, err := SaveWithCwd(file, "sess_old", old, "починить сборку", `C:\work\project`); err != nil || !saved {
+		t.Fatalf("seed old: %t %v", saved, err)
+	}
+	if saved, _, err := SaveWithCwd(file, "sess_neighbour", neighbour, "другой чат", `C:\work\project`); err != nil || !saved {
+		t.Fatalf("seed neighbour: %t %v", saved, err)
+	}
+
+	removed, ambiguous, err := Supersede(file, "sess_new", `c:\work\project`, "починить сборку", 30*time.Minute, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed != "sess_old" || len(ambiguous) != 0 {
+		t.Fatalf("removed=%q ambiguous=%v", removed, ambiguous)
+	}
+	if _, ok := Load(file, "sess_old"); ok {
+		t.Fatal("the replaced thread is still bound")
+	}
+	if _, ok := Load(file, "sess_neighbour"); !ok {
+		t.Fatal("a thread of another chat in the same workspace was deleted")
+	}
+}
+
+// Two chats of one workspace with unclear titles must not cost one of them its
+// thread: nothing is deleted and the candidates are reported.
+func TestSupersedeLeavesAmbiguousBindingsAlone(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "gooddy-sessions.json")
+	threads := map[string]string{
+		"sess_one":   "https://www.google.com/search?q=one&udm=50&mtid=a&mstk=b",
+		"sess_two":   "https://www.google.com/search?q=two&udm=50&mtid=c&mstk=d",
+	}
+	for id, thread := range threads {
+		if saved, _, err := SaveWithCwd(file, id, thread, "вопрос", `C:\work\project`); err != nil || !saved {
+			t.Fatalf("seed %s: %t %v", id, saved, err)
+		}
+	}
+	removed, ambiguous, err := Supersede(file, "sess_new", `C:\work\project`, "совсем другое начало", 30*time.Minute, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed != "" || len(ambiguous) != 2 {
+		t.Fatalf("removed=%q ambiguous=%v", removed, ambiguous)
+	}
+	if entries := List(file); len(entries) != 2 {
+		t.Fatalf("bindings were deleted: %v", entries)
+	}
+}
+
+// A binding older than the handoff window belongs to a chat nobody compacts
+// right now.
+func TestSupersedeIgnoresOldBindings(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "gooddy-sessions.json")
+	if saved, _, err := SaveWithCwd(file, "sess_old", "https://www.google.com/search?q=old&udm=50&mtid=a&mstk=b", "починить сборку", `C:\work\project`); err != nil || !saved {
+		t.Fatalf("seed old: %t %v", saved, err)
+	}
+	removed, ambiguous, err := Supersede(file, "sess_new", `C:\work\project`, "починить сборку", 30*time.Minute, time.Now().Add(2*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed != "" || len(ambiguous) != 0 {
+		t.Fatalf("removed=%q ambiguous=%v", removed, ambiguous)
+	}
+	if _, ok := Load(file, "sess_old"); !ok {
+		t.Fatal("a binding outside the window was deleted")
 	}
 }

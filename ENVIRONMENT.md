@@ -84,6 +84,19 @@
 | `GOODDY_COMPACT_THRESHOLD_PERCENT` | `70` | `70` | Процент окна, после которого запускается автосжатие (0–100). |
 | `GOODDY_COMPACT_KEEP_RECENT_TURNS` | `2` | `2` | Сколько последних ходов сохранять дословно в передаваемом контексте. |
 
+## Суммаризатор для кнопки «Сжать сейчас»
+
+Coddy пропускает ACP-модель в цепочке суммаризаторов, поэтому сводку пишет
+loopback-endpoint самого провайдера. `gooddy setup` прописывает его в
+`config.yaml` как провайдера `gooddy-local` и `compaction.model`.
+
+| Переменная | По умолчанию | Сейчас | Описание |
+|---|---|---|---|
+| `GOODDY_SUMMARIZER_PORT` | `47654` | `47654` | Порт endpoint на `127.0.0.1`; должен совпадать с `api_base` провайдера `gooddy-local` в `config.yaml`. |
+| `GOODDY_SUMMARIZER_TOKEN` | `gooddy-local` | `gooddy-local` | Ключ, который endpoint ждёт в `Authorization: Bearer`; должен совпадать с `api_key` провайдера `gooddy-local`. |
+| `GOODDY_SUMMARIZER_TIMEOUT_MS` | `300000` | `300000` | Сколько ждать сводку от Google AI Mode. |
+| `GOODDY_SUPERSEDE_WINDOW_MIN` | `30` | `30` | Окно, в котором привязка старого Google-треда после сжатия считается замещаемой и удаляется. |
+
 ## Диагностика
 
 | Переменная | По умолчанию | Сейчас | Описание |

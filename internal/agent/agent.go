@@ -87,6 +87,8 @@ type Config struct {
 	DialoguesPath  string
 	Toolset        string
 	HistoryMode    string
+	// SupersedeWindow bounds how old the binding a compaction replaces may be.
+	SupersedeWindow time.Duration
 	Log            func(string)
 }
 
@@ -105,6 +107,10 @@ func DefaultConfig() Config {
 		ModesPath:      filepath.Join(home, "gooddy", "modes.json"),
 		Toolset:        "basic",
 		HistoryMode:    "attach",
+		SupersedeWindow: 30 * time.Minute,
+	}
+	if value, err := strconv.Atoi(strings.TrimSpace(os.Getenv("GOODDY_SUPERSEDE_WINDOW_MIN"))); err == nil && value > 0 {
+		config.SupersedeWindow = time.Duration(value) * time.Minute
 	}
 	if value, err := strconv.Atoi(strings.TrimSpace(os.Getenv("GOODDY_GOOGLE_PROMPT_MAX_CHARS"))); err == nil && value > 0 {
 		config.MaxPromptChars = value
@@ -167,6 +173,13 @@ type session struct {
 	threadURL      string
 	pendingResume  string
 	resumeMarker   string
+	// chatStart is the first user message of the Coddy chat. It travels across
+	// a compaction handoff, where the ACP session and the turn change while the
+	// chat stays the same.
+	chatStart string
+	// handoffFirst is set when the turn arrived as a compacted transcript: its
+	// first message names the thread that compaction replaces.
+	handoffFirst string
 }
 
 // Agent is the ACP request handler.
@@ -729,10 +742,12 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 	// Coddy compacts a long conversation and resends the transcript as a plain
 	// user message. It travels as a file, as in the Node provider, so the real
 	// question stays the prompt and the transcript never eats the input limit.
+	handoff := ""
 	if history, message, ok := splitHistoryPrompt(text); ok {
 		if a.config.HistoryMode != "drop" {
 			attachments = append([]aimode.Attachment{conversationAttachment(history)}, attachments...)
 		}
+		handoff = history
 		text = message
 	}
 	// A request longer than the input limit is not refused: the whole text goes
@@ -752,11 +767,21 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 	s.active = true
 	if s.title == "" {
 		s.title = firstLine(text)
+		if s.chatStart == "" {
+			s.chatStart = s.title
+		}
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
 	mode := s.mode
 	s.mu.Unlock()
+	if handoff != "" {
+		a.beginHandoff(s, handoff)
+		a.update(s.id, map[string]any{
+			"sessionUpdate": "agent_message_chunk",
+			"content":       map[string]any{"type": "text", "text": handoffNotice},
+		})
+	}
 
 	defer func() {
 		s.mu.Lock()
@@ -772,6 +797,15 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 		return a.runDialogueCommand(runCtx, s)
 	case "sessions":
 		return a.runSessionsCommand(s)
+	case "compact":
+		if !a.compactEnabled() {
+			a.update(s.id, map[string]any{
+				"sessionUpdate": "agent_message_chunk",
+				"content":       map[string]any{"type": "text", "text": "Сжатие контекста выключено (GOODDY_COMPACT_ENABLED=0).\n"},
+			})
+			return map[string]any{"stopReason": "end_turn"}, nil
+		}
+		return a.runCompactCommand(runCtx, s)
 	}
 
 	driver, err := a.driverFor(runCtx, s)
@@ -1046,8 +1080,17 @@ func (a *Agent) rememberThread(s *session, value string) {
 	s.mu.Lock()
 	s.threadURL = value
 	title := s.title
+	cwd := s.cwd
+	chatStart := s.chatStart
+	handoffFirst := s.handoffFirst
 	s.mu.Unlock()
-	saved, conflict, err := dialogues.Save(a.config.DialoguesPath, s.id, value, title)
+	saved, conflict, err := dialogues.SaveBinding(a.config.DialoguesPath, dialogues.Entry{
+		SessionID: s.id,
+		URL:       value,
+		Title:     title,
+		Cwd:       cwd,
+		ChatStart: chatStart,
+	})
 	if err != nil {
 		a.config.Log("Dialogue binding was not saved: " + err.Error())
 		return
@@ -1055,6 +1098,130 @@ func (a *Agent) rememberThread(s *session, value string) {
 	if !saved && conflict != "" {
 		a.config.Log("Dialogue binding of this session is already held by " + conflict)
 	}
+	if handoffFirst == "" {
+		return
+	}
+	// The turn arrived as a compacted transcript, so this chat's previous Google
+	// thread is replaced: its binding must not be reopened by anything later.
+	removed, ambiguous, supersedeErr := dialogues.Supersede(
+		a.config.DialoguesPath, s.id, cwd, handoffFirst, a.config.SupersedeWindow, time.Now())
+	s.mu.Lock()
+	s.handoffFirst = ""
+	s.mu.Unlock()
+	switch {
+	case supersedeErr != nil:
+		a.config.Log("Old dialogue binding was not removed: " + supersedeErr.Error())
+	case removed != "":
+		a.config.Log("Old dialogue binding removed after compaction: " + removed)
+	case len(ambiguous) > 0:
+		a.config.Log("Old dialogue binding could not be chosen among " + strings.Join(ambiguous, ", "))
+	}
+}
+
+// handoffNotice tells the person that the compacted dialogue continues in a new
+// Google thread, so a missing history in the old one is not a surprise.
+const handoffNotice = "Контекст сжат; продолжение перенесено в новый диалог Google AI Mode.\n\n"
+
+// beginHandoff starts the compacted dialogue in a new Google thread. Coddy sends
+// the compacted transcript as the first prompt of a fresh ACP session, so the old
+// thread is not continued; when the same transcript arrives in a session that
+// still holds a thread (a reload, a reused session), that thread is dropped here
+// instead of being answered from.
+func (a *Agent) beginHandoff(s *session, transcript string) {
+	s.mu.Lock()
+	previous := s.threadURL
+	if previous == "" {
+		previous = s.pendingResume
+	}
+	s.threadURL = ""
+	s.pendingResume = ""
+	s.resumeMarker = ""
+	if start := firstTranscriptMessage(transcript); start != "" {
+		s.chatStart = start
+		s.handoffFirst = start
+	}
+	driver := s.driver
+	s.driver = nil
+	s.mu.Unlock()
+	if driver != nil {
+		_ = driver.Close()
+	}
+	if previous != "" {
+		a.config.Log("Compaction handoff: the Google thread of this session is replaced")
+	}
+}
+
+// compactEnabled reports whether this provider offers compaction at all.
+func (a *Agent) compactEnabled() bool { return compactionSettings().Enabled }
+
+// runCompactCommand summarizes the current dialogue with Coddy's compaction
+// instruction and continues in a new Google AI Mode thread: the compacted
+// context travels there as a file, and the old thread is left behind.
+func (a *Agent) runCompactCommand(ctx context.Context, s *session) (any, error) {
+	announce := func(text string) {
+		a.update(s.id, map[string]any{
+			"sessionUpdate": "agent_message_chunk",
+			"content":       map[string]any{"type": "text", "text": text},
+		})
+	}
+	s.mu.Lock()
+	turns := append([]map[string]any(nil), s.history...)
+	started := aimode.IsThreadURL(s.threadURL) || aimode.IsThreadURL(s.pendingResume)
+	s.mu.Unlock()
+	if !started || len(turns) == 0 {
+		announce("Нечего сжимать: диалог Google AI Mode ещё не начат.\n")
+		return map[string]any{"stopReason": "end_turn"}, nil
+	}
+	driver, err := a.driverFor(ctx, s)
+	if err != nil {
+		announce(turnFailureText(err))
+		return map[string]any{"stopReason": "end_turn"}, nil
+	}
+	a.resumeThread(s, driver)
+	promptSet := prompts.Read(a.config.PromptsPath)
+	instruction := aimode.Attachment{Name: "coddy-compaction-instruction.md", Data: []byte(compaction.Prompt(promptSet))}
+	raw, err := driver.Prompt(ctx, "/compact", []aimode.Attachment{instruction}, nil)
+	if err != nil {
+		announce(turnFailureText(err))
+		return map[string]any{"stopReason": "end_turn"}, nil
+	}
+	if phrase, refused := extract.Refusal(raw.Answer, extract.DefaultSelectors()); refused {
+		announce(refusalText(phrase, false))
+		return map[string]any{"stopReason": "end_turn"}, nil
+	}
+	filter := &tools.ToolBlockFilter{}
+	summary := strings.TrimSpace(filter.Push(raw.Answer) + filter.Finish())
+	if summary == "" {
+		announce("Google AI Mode вернул пустую сводку: контекст не сжат.\n")
+		return map[string]any{"stopReason": "end_turn"}, nil
+	}
+	settings := compactionSettings()
+	handoff := aimode.Attachment{
+		Name: "coddy-compacted-context.md",
+		Data: []byte(compaction.Handoff(summary, turns, settings.KeepRecent, promptSet)),
+	}
+	seed := strings.TrimSpace(promptSet.Text("compactionSeed"))
+	if seed == "" {
+		seed = "Продолжи работу над исходным запросом."
+	}
+	a.beginHandoff(s, "")
+	next, err := a.driverFor(ctx, s)
+	if err != nil {
+		announce(turnFailureText(err))
+		return map[string]any{"stopReason": "end_turn"}, nil
+	}
+	answer, err := next.Prompt(ctx, seed, []aimode.Attachment{handoff}, nil)
+	if err != nil {
+		announce(turnFailureText(err))
+		return map[string]any{"stopReason": "end_turn"}, nil
+	}
+	s.mu.Lock()
+	s.history = nil
+	s.mu.Unlock()
+	a.rememberThread(s, answer.URL)
+	announce(handoffNotice)
+	announce(dialogueLinkText(promptSet, answer.URL))
+	return map[string]any{"stopReason": "end_turn"}, nil
 }
 
 // resumeThread reopens the saved Google thread on a freshly attached tab. When

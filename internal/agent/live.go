@@ -189,6 +189,12 @@ func (d *liveDriver) Prompt(ctx context.Context, prompt string, attachments []ai
 	return d.browser.AskAttachments(ctx, prompt, attachments, onChunk)
 }
 
+// Reset opens a fresh AI Mode page in this tab, which starts a new Google
+// thread: the follow-up rounds and the summarizer rely on it.
+func (d *liveDriver) Reset() error {
+	return d.browser.Reset()
+}
+
 func (d *liveDriver) Close() error {
 	return d.browser.Close()
 }

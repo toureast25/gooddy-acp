@@ -23,6 +23,15 @@ type Entry struct {
 	URL       string
 	Title     string
 	UpdatedAt string
+	// CreatedAt and Cwd let a later compaction recognise the thread it replaced:
+	// the compacted transcript of one Coddy chat arrives in a fresh ACP session
+	// of the same workspace, and that chat's old thread must not be reopened.
+	CreatedAt string
+	Cwd       string
+	// ChatStart is the first user message of the Coddy chat the thread belongs
+	// to. It survives compaction handoffs, where the ACP session and the first
+	// message of the turn change while the chat stays the same.
+	ChatStart string
 }
 
 // Path is where the bindings live: the same file the Node provider used.
@@ -80,8 +89,21 @@ func Load(file, sessionID string) (Entry, bool) {
 // another session already holds it, the existing binding wins and its id is
 // returned so the caller can say why nothing was written.
 func Save(file, sessionID, threadURL, title string) (bool, string, error) {
+	return SaveWithCwd(file, sessionID, threadURL, title, "")
+}
+
+// SaveWithCwd is Save with the workspace of the session, which is what a
+// compaction handoff uses to find the binding it replaces.
+func SaveWithCwd(file, sessionID, threadURL, title, cwd string) (bool, string, error) {
+	return SaveBinding(file, Entry{SessionID: sessionID, URL: threadURL, Title: title, Cwd: cwd})
+}
+
+// SaveBinding writes one binding as it is given. CreatedAt of an existing entry
+// is kept, so the file still shows when the chat's binding first appeared.
+func SaveBinding(file string, entry Entry) (bool, string, error) {
+	sessionID := entry.SessionID
 	id := strings.TrimSpace(sessionID)
-	normalized := NormalizeURL(threadURL)
+	normalized := NormalizeURL(entry.URL)
 	if id == "" || normalized == "" {
 		return false, "", nil
 	}
@@ -91,15 +113,142 @@ func Save(file, sessionID, threadURL, title string) (bool, string, error) {
 			return false, otherID, nil
 		}
 	}
+	createdAt := time.Now().UTC().Format(time.RFC3339)
+	if previous, ok := sessions[id]; ok && previous.CreatedAt != "" {
+		createdAt = previous.CreatedAt
+	}
 	sessions[id] = Entry{
 		URL:       normalized,
-		Title:     trimTitle(title),
+		Title:     trimTitle(entry.Title),
 		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+		CreatedAt: createdAt,
+		Cwd:       strings.TrimSpace(entry.Cwd),
+		ChatStart: strings.TrimSpace(entry.ChatStart),
 	}
 	if err := write(file, sessions); err != nil {
 		return false, "", err
 	}
 	return true, "", nil
+}
+
+// Delete removes one binding.
+func Delete(file, sessionID string) (bool, error) {
+	id := strings.TrimSpace(sessionID)
+	if id == "" {
+		return false, nil
+	}
+	sessions := read(file)
+	if _, ok := sessions[id]; !ok {
+		return false, nil
+	}
+	delete(sessions, id)
+	if err := write(file, sessions); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// Supersede deletes the binding a context compaction has replaced.
+//
+// Coddy sends the compacted transcript of one chat as the first prompt of a
+// fresh ACP session, so the chat's previous Google thread is bound to a session
+// that is gone. The transcript opens with the chat's first user message, which
+// is the title that binding was saved with, so the match is exact. Without that
+// title the newest binding of the same workspace inside the window is taken;
+// anything still ambiguous is left alone and reported instead of guessing,
+// because deleting a neighbouring chat's thread loses its dialogue.
+//
+// removed is the id whose binding was deleted, ambiguous lists the candidates
+// that were not touched.
+func Supersede(file, keepSessionID, cwd, firstMessage string, window time.Duration, now time.Time) (removed string, ambiguous []string, err error) {
+	keep := strings.TrimSpace(keepSessionID)
+	workspace := normalizeDir(cwd)
+	if workspace == "" {
+		return "", nil, nil
+	}
+	if window <= 0 {
+		window = 30 * time.Minute
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	sessions := read(file)
+	wanted := normalizeTitle(firstMessage)
+
+	candidates := make([]Entry, 0, 4)
+	for id, entry := range sessions {
+		if id == keep || normalizeDir(entry.Cwd) != workspace {
+			continue
+		}
+		updated, parseErr := time.Parse(time.RFC3339, entry.UpdatedAt)
+		if parseErr != nil {
+			continue
+		}
+		age := now.Sub(updated)
+		if age < 0 || age > window {
+			continue
+		}
+		entry.SessionID = id
+		candidates = append(candidates, entry)
+	}
+	sort.Slice(candidates, func(left, right int) bool {
+		return candidates[left].UpdatedAt > candidates[right].UpdatedAt
+	})
+	if len(candidates) == 0 {
+		return "", nil, nil
+	}
+
+	match := -1
+	if wanted != "" {
+		for index, entry := range candidates {
+			start := entry.ChatStart
+			if strings.TrimSpace(start) == "" {
+				start = entry.Title
+			}
+			if normalizeTitle(start) == wanted {
+				if match >= 0 {
+					match = -2
+					break
+				}
+				match = index
+			}
+		}
+	}
+	if match == -2 {
+		return "", idsOf(candidates), nil
+	}
+	if match < 0 {
+		if len(candidates) > 1 {
+			return "", idsOf(candidates), nil
+		}
+		match = 0
+	}
+	id := candidates[match].SessionID
+	delete(sessions, id)
+	if err := write(file, sessions); err != nil {
+		return "", nil, err
+	}
+	return id, nil, nil
+}
+
+func idsOf(entries []Entry) []string {
+	ids := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		ids = append(ids, entry.SessionID)
+	}
+	return ids
+}
+
+func normalizeDir(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return ""
+	}
+	return strings.ToLower(filepath.Clean(trimmed))
+}
+
+func normalizeTitle(value string) string {
+	return strings.Join(strings.Fields(strings.ToLower(value)), " ")
 }
 
 // List returns every binding, newest first.
@@ -146,6 +295,9 @@ func read(file string) map[string]Entry {
 				URL:       NormalizeURL(jsonx.String(entry["url"])),
 				Title:     jsonx.String(entry["title"]),
 				UpdatedAt: jsonx.String(entry["updatedAt"]),
+				CreatedAt: jsonx.String(entry["createdAt"]),
+				Cwd:       jsonx.String(entry["cwd"]),
+				ChatStart: jsonx.String(entry["chatStart"]),
 			}
 		}
 		return sessions
@@ -167,11 +319,21 @@ func write(file string, sessions map[string]Entry) error {
 	}
 	stored := make(map[string]any, len(sessions))
 	for id, entry := range sessions {
-		stored[id] = map[string]any{
+		record := map[string]any{
 			"url":       entry.URL,
 			"title":     entry.Title,
 			"updatedAt": entry.UpdatedAt,
 		}
+		if entry.CreatedAt != "" {
+			record["createdAt"] = entry.CreatedAt
+		}
+		if entry.Cwd != "" {
+			record["cwd"] = entry.Cwd
+		}
+		if entry.ChatStart != "" {
+			record["chatStart"] = entry.ChatStart
+		}
+		stored[id] = record
 	}
 	payload, err := jsonx.EncodeIndent(map[string]any{"version": 1, "sessions": stored}, "  ")
 	if err != nil {

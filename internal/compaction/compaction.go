@@ -76,6 +76,44 @@ func summarize(turns []map[string]any, promptSet prompts.Set) string {
 	return strings.TrimSpace(strings.Join(parts, "\n\n"))
 }
 
+// Prompt is the instruction that turns the current AI Mode dialogue into a
+// summary. The wording is Coddy's own compaction instruction, so a summary of
+// this provider is compacted by the same rules as anywhere else in Coddy.
+func Prompt(promptSet prompts.Set) string {
+	return strings.Join([]string{
+		strings.TrimSpace(promptSet.Text("compactionIntro")),
+		"",
+		"<coddy-compaction-instruction>",
+		strings.TrimSpace(promptSet.Text("compactionInstruction")),
+		"</coddy-compaction-instruction>",
+	}, "\n")
+}
+
+// Handoff is what seeds the new dialogue: the summary, and the last turns kept
+// verbatim so the continuation does not lose the working state.
+func Handoff(summary string, turns []map[string]any, keepRecent int, promptSet prompts.Set) string {
+	parts := []string{
+		strings.TrimSpace(promptSet.Text("handoffIntro")),
+		"",
+		strings.TrimSpace(promptSet.Text("handoffContextTitle")),
+		strings.TrimSpace(summary),
+	}
+	keep := keepRecent
+	if keep < 0 {
+		keep = 0
+	}
+	if keep > len(turns) {
+		keep = len(turns)
+	}
+	if keep > 0 {
+		parts = append(parts, "", strings.TrimSpace(promptSet.Text("handoffRecentTitle")))
+		for _, turn := range turns[len(turns)-keep:] {
+			parts = append(parts, "", "User:", fmt.Sprint(turn["user"]), "", "Assistant:", fmt.Sprint(turn["assistant"]))
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
 func truncate(value string, limit int) string {
 	value = strings.Join(strings.Fields(value), " ")
 	if len(value) <= limit {

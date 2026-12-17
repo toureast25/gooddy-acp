@@ -66,7 +66,7 @@ func TestApplyKeepsOtherProvidersAndModels(t *testing.T) {
 	if !strings.Contains(result.Source, "  - model: qoder/auto") {
 		t.Fatalf("the qoder model is gone:\n%s", result.Source)
 	}
-	if got := strings.Count(result.Source, "  - name: gooddy"); got != 1 {
+	if got := strings.Count(result.Source, "  - name: gooddy\n"); got != 1 {
 		t.Fatalf("gooddy provider appears %d times", got)
 	}
 	if got := strings.Count(result.Source, "  - model: gooddy/google-ai-mode"); got != 1 {
@@ -108,7 +108,7 @@ models:
 	if !strings.Contains(result.Source, "  - name: other\n    type: acp") {
 		t.Fatalf("the neighbouring provider was damaged:\n%s", result.Source)
 	}
-	if got := strings.Count(result.Source, "  - name: gooddy"); got != 1 {
+	if got := strings.Count(result.Source, "  - name: gooddy\n"); got != 1 {
 		t.Fatalf("gooddy provider appears %d times", got)
 	}
 }
@@ -156,5 +156,63 @@ func TestWriteCreatesAMissingConfig(t *testing.T) {
 	}
 	if !strings.Contains(string(written), "  - name: gooddy") || !strings.Contains(string(written), "  - model: gooddy/google-ai-mode") {
 		t.Fatalf("incomplete config:\n%s", written)
+	}
+}
+
+// Coddy skips an ACP model in its compaction chain, so the button "Сжать
+// сейчас" needs a summarizer behind another provider. Setup points it at the
+// loopback endpoint of this binary.
+func TestApplyRegistersTheSummarizerAsTheCompactionModel(t *testing.T) {
+	result, err := Apply(sourceWithQoder, testOptions())
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	for _, want := range []string{
+		"  - name: gooddy-local\n    type: openai\n    api_base: http://127.0.0.1:47654/v1\n    api_key: gooddy-local",
+		"  - model: gooddy-local/gooddy-ai-mode\n    max_context_tokens: 128000",
+		"compaction:\n  enable: true\n  model: gooddy-local/gooddy-ai-mode",
+	} {
+		if !strings.Contains(result.Source, want) {
+			t.Fatalf("missing %q in:\n%s", want, result.Source)
+		}
+	}
+	if !result.CompactionSet || result.CompactionModel != "gooddy-local/gooddy-ai-mode" {
+		t.Fatalf("result = %+v", result)
+	}
+}
+
+// The person's own compaction settings survive setup: only the model line is
+// replaced, and nothing is added twice.
+func TestApplyKeepsTheExistingCompactionSettings(t *testing.T) {
+	source := sourceWithQoder + `
+compaction:
+  auto_enable: false
+  threshold_percent: 80
+  keep_recent_turns: 4
+  model: ""
+`
+	result, err := Apply(source, testOptions())
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	for _, want := range []string{
+		"  auto_enable: false",
+		"  threshold_percent: 80",
+		"  keep_recent_turns: 4",
+		"  model: gooddy-local/gooddy-ai-mode",
+	} {
+		if got := strings.Count(result.Source, want); got != 1 {
+			t.Fatalf("%q appears %d times in:\n%s", want, got, result.Source)
+		}
+	}
+	if strings.Contains(result.Source, "  enable: true") {
+		t.Fatalf("an existing compaction section must keep its own switches:\n%s", result.Source)
+	}
+	second, err := Apply(result.Source, testOptions())
+	if err != nil {
+		t.Fatalf("apply again: %v", err)
+	}
+	if second.Source != result.Source {
+		t.Fatalf("the second apply changed the file:\n%s", second.Source)
 	}
 }

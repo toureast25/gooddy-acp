@@ -20,6 +20,7 @@ import (
 	"gooddy-acp/internal/coddysetup"
 	"gooddy-acp/internal/extract"
 	"gooddy-acp/internal/jsonx"
+	"gooddy-acp/internal/summarizer"
 )
 
 const version = "0.1.0-go"
@@ -48,6 +49,8 @@ func main() {
 		runDoctor(os.Args[2:])
 	case "recover":
 		runRecover(os.Args[2:])
+	case "summarizer":
+		runSummarizer(os.Args[2:])
 	case "runtime":
 		runRuntime(os.Args[2:])
 	case "chrome":
@@ -67,6 +70,7 @@ func main() {
 func runACP() {
 	factory := agent.NewLiveFactory(chrome.Port(), aimode.DefaultConfig())
 	instance := agent.New(agent.DefaultConfig(), factory)
+	endpoint, summaries := startSummarizer(factory)
 	peer := acp.NewPeer(os.Stdin, os.Stdout, instance.Handler())
 	instance.SetPeer(peer)
 
@@ -78,6 +82,12 @@ func runACP() {
 	go func() {
 		peer.Close()
 		instance.Dispose()
+		if endpoint != nil {
+			_ = endpoint.Close()
+		}
+		if summaries != nil {
+			_ = summaries.Close()
+		}
 		_ = factory.Close()
 		close(done)
 	}()
@@ -474,12 +484,22 @@ func runSetup(args []string) {
 	if err != nil {
 		fail(err)
 	}
+	options.SummarizerPort = summarizer.DefaultConfig().Port
 	dryRun := false
+	autostart := true
 	configPath := ""
 	for _, argument := range args {
 		switch {
 		case argument == "--dry-run":
 			dryRun = true
+		case argument == "--no-autostart":
+			autostart = false
+		case argument == "--remove-autostart":
+			if err := removeSummarizerAutostart(); err != nil {
+				fail(err)
+			}
+			fmt.Println("autostart: removed")
+			return
 		case strings.HasPrefix(argument, "--config="):
 			configPath = strings.TrimPrefix(argument, "--config=")
 		default:
@@ -507,10 +527,48 @@ func runSetup(args []string) {
 	}
 	fmt.Printf("provider: gooddy (acp) -> %s\n", options.Command)
 	fmt.Printf("config:   %s\n", configPath)
-	fmt.Printf("changed:  provider=%t model=%t\n", result.ProviderSet, result.ModelSet)
+	fmt.Printf("changed:  provider=%t model=%t compaction=%t\n", result.ProviderSet, result.ModelSet, result.CompactionSet)
+	fmt.Printf("compact:  %s (кнопка «Сжать сейчас» идёт в gooddy summarizer на 127.0.0.1)\n", result.CompactionModel)
+	if autostart {
+		reportSummarizerAutostart(options.SummarizerPort)
+	}
 	fmt.Println("Coddy reloads config.yaml on its own; restart it if the provider does not appear.")
 }
 
+// reportSummarizerAutostart makes the endpoint survive a Coddy restart: the
+// button "Сжать сейчас" calls it when no agent process is alive.
+func reportSummarizerAutostart(port int) {
+	executable, err := os.Executable()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "gooddy: autostart skipped:", err)
+		return
+	}
+	if command, err := installSummarizerAutostart(executable); err != nil {
+		fmt.Fprintln(os.Stderr, "gooddy: autostart skipped:", err)
+		fmt.Println("summarizer: запустите `gooddy summarizer` в фоне, иначе кнопка ответит «Не удалось сжать контекст»")
+		return
+	} else {
+		fmt.Printf("autostart: %s\n", command)
+	}
+	if healthy, _ := summarizer.Probe(port, 2*time.Second); healthy {
+		fmt.Printf("summarizer: уже отвечает на 127.0.0.1:%d\n", port)
+		return
+	}
+	if err := startSummarizerDetached(executable); err != nil {
+		fmt.Fprintln(os.Stderr, "gooddy: summarizer did not start:", err)
+		fmt.Println("summarizer: запустите `gooddy summarizer` вручную")
+		return
+	}
+	for attempt := 0; attempt < 20; attempt++ {
+		time.Sleep(150 * time.Millisecond)
+		if healthy, _ := summarizer.Probe(port, time.Second); healthy {
+			fmt.Printf("summarizer: запущен на 127.0.0.1:%d\n", port)
+			return
+		}
+	}
+	fmt.Println("summarizer: процесс запущен, но порт ещё не отвечает; check gooddy doctor")
+}
+
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: gooddy [acp] | version | chrome | extract <file.html> | cdp [port] | ask [--port=N] [--url=URL] [--timeout=2m] [--poll=500ms] <prompt> | inspect [--save[=path]] [--question=...] | setup [--dry-run] [--config=path] | doctor | recover [--key=...] | runtime")
+	fmt.Fprintln(os.Stderr, "usage: gooddy [acp] | version | chrome | extract <file.html> | cdp [port] | ask [--port=N] [--url=URL] [--timeout=2m] [--poll=500ms] <prompt> | inspect [--save[=path]] [--question=...] | setup [--dry-run] [--no-autostart] [--remove-autostart] [--config=path] | summarizer [--port=N] | doctor | recover [--key=...] | runtime")
 }

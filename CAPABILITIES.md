@@ -419,8 +419,19 @@ HTTP-сервер:
 Команды пользователя (не инструменты модели):
 
 - `/sessions` — список сохранённых привязок Coddy ↔ Google.
-- `/compact` — сжать диалог и продолжить в новом (если
-  `GOODDY_COMPACT_ENABLED=true`).
+- `/compact` — сжать диалог по инструкции Coddy и продолжить в новом
+  Google-треде (если `GOODDY_COMPACT_ENABLED=true`): сводку пишет Google,
+  в новый тред уходят сводка и последние ходы, привязка старого треда удаляется.
+
+Сжатие по кнопке «Сжать сейчас» из веб-интерфейса Coddy идёт мимо агента:
+Coddy пропускает ACP-модель в цепочке суммаризаторов, поэтому провайдер
+поднимает на `127.0.0.1:47654` (порт задаёт `GOODDY_SUMMARIZER_PORT`)
+OpenAI-совместимый endpoint (`/v1/models`, `/v1/chat/completions`), а
+`gooddy setup` прописывает провайдера `gooddy-local` и
+`compaction.model: gooddy-local/gooddy-ai-mode`. Сжатый транскрипт Coddy
+присылает первым промптом новой ACP-сессии: провайдер открывает новый тред
+Google AI Mode, прикладывает `coddy-conversation.md` и сообщает в чат
+«Контекст сжат; продолжение перенесено в новый диалог Google AI Mode.».
 
 Что провайдер прикладывает к запросу:
 
@@ -433,7 +444,8 @@ HTTP-сервер:
 | `coddy-session-state.json` | если есть goal/todo/планы | Цель, todo и имена планов. |
 | `coddy-conversation.md` | `GOODDY_HISTORY=attach` | Сжатая история Coddy. |
 | `coddy-request.md` | запрос длиннее `GOODDY_GOOGLE_PROMPT_MAX_CHARS` | Весь текст запроса целиком; в поле ввода остаётся короткий указатель на файл. |
-| `coddy-compacted-context.md` | при сжатии | Перенос контекста в новый диалог. |
+| `coddy-compacted-context.md` | при сжатии | Перенос контекста в новый диалог (сводка и последние ходы). |
+| `coddy-compaction-instruction.md` | при `/compact` | Инструкция сжатия Coddy для суммаризатора. |
 
 ---
 
