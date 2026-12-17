@@ -89,6 +89,14 @@ type liveDriver struct {
 
 var _ DialogueOpener = (*LiveFactory)(nil)
 
+var _ ThreadResumer = (*liveDriver)(nil)
+
+// ResumeThread opens the saved thread in this tab, so the next question
+// continues the conversation Google already has.
+func (d *liveDriver) ResumeThread(threadURL, marker string) (bool, error) {
+	return d.browser.ResumeThread(threadURL, marker)
+}
+
 // OpenDialogue opens a thread address in a visible window of the gooddy Chrome
 // profile: the thread tokens belong to that profile, so any other browser would
 // start a new conversation instead of reopening this one. The returned bool

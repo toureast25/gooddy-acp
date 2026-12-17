@@ -213,6 +213,41 @@ func (b *Browser) Snapshot() (Snapshot, error) {
 	}, nil
 }
 
+// ResumeThread opens a saved thread address and reports whether the
+// conversation really came back. Google answers a live thread with its previous
+// turns; an expired or unknown one leaves an empty AI Mode page, which must not
+// be mistaken for a restored dialogue — the next prompt would otherwise answer
+// with no idea of what was said before.
+func (b *Browser) ResumeThread(threadURL, marker string) (bool, error) {
+	if !IsThreadURL(threadURL) {
+		return false, fmt.Errorf("not a dialogue address: %s", threadURL)
+	}
+	if err := b.Navigate(threadURL); err != nil {
+		return false, err
+	}
+	deadline := time.Now().Add(b.config.TabLoadTimeout)
+	for time.Now().Before(deadline) {
+		snapshot, err := b.Snapshot()
+		if err == nil {
+			if snapshot.SignIn {
+				return false, ErrSignIn
+			}
+			if snapshot.ReadyState != "loading" {
+				if strings.TrimSpace(marker) != "" && strings.Contains(snapshot.Text, marker) {
+					return true, nil
+				}
+				if strings.TrimSpace(snapshot.Answer) != "" {
+					return true, nil
+				}
+			}
+		}
+		if !sleepContext(context.Background(), b.config.PollInterval) {
+			break
+		}
+	}
+	return false, nil
+}
+
 func isBlankURL(value string) bool {
 	trimmed := strings.TrimSpace(value)
 	return trimmed == "" || strings.EqualFold(trimmed, "about:blank")

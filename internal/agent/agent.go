@@ -23,6 +23,7 @@ import (
 	"gooddy-acp/internal/acp"
 	"gooddy-acp/internal/aimode"
 	"gooddy-acp/internal/compaction"
+	"gooddy-acp/internal/dialogues"
 	"gooddy-acp/internal/extract"
 	"gooddy-acp/internal/jsonx"
 	"gooddy-acp/internal/modes"
@@ -67,6 +68,12 @@ type DialogueOpener interface {
 	OpenDialogue(ctx context.Context, threadURL string) (needsSignIn bool, err error)
 }
 
+// ThreadResumer is a driver that can reopen a saved Google thread on a fresh
+// tab instead of leaving it on the AI Mode home page.
+type ThreadResumer interface {
+	ResumeThread(threadURL, marker string) (bool, error)
+}
+
 // Config holds the ACP-layer settings.
 type Config struct {
 	Home           string
@@ -78,6 +85,7 @@ type Config struct {
 	ToolHeartbeat  time.Duration
 	PromptsPath    string
 	ModesPath      string
+	DialoguesPath  string
 	Toolset        string
 	HistoryMode    string
 	Log            func(string)
@@ -158,6 +166,8 @@ type session struct {
 	modeMCP        modes.MCP
 	appliedContext map[string]string
 	threadURL      string
+	pendingResume  string
+	resumeMarker   string
 }
 
 // Agent is the ACP request handler.
@@ -184,6 +194,9 @@ func New(config Config, factory DriverFactory) *Agent {
 	}
 	if config.Home == "" {
 		config.Home = homeDirectory()
+	}
+	if config.DialoguesPath == "" {
+		config.DialoguesPath = dialogues.Path(config.Home)
 	}
 	if config.MaxToolRounds <= 0 {
 		config.MaxToolRounds = defaultToolRounds
@@ -455,6 +468,13 @@ func (a *Agent) newSession(id string, params any) *session {
 		systemPrompt:   systemPromptOf(params),
 		grants:         make(map[string]bool),
 		appliedContext: make(map[string]string),
+	}
+	// A saved binding is the whole point of surviving a restart: the next prompt
+	// reopens that Google thread instead of starting a new one.
+	if entry, ok := dialogues.Load(a.config.DialoguesPath, id); ok {
+		s.threadURL = entry.URL
+		s.pendingResume = entry.URL
+		s.resumeMarker = entry.Title
 	}
 	a.mu.Lock()
 	a.sessions[id] = s
@@ -740,8 +760,11 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 		a.scheduleIdleClose(s)
 	}()
 
-	if commandName(text) == "dialogue" {
+	switch commandName(text) {
+	case "dialogue":
 		return a.runDialogueCommand(runCtx, s)
+	case "sessions":
+		return a.runSessionsCommand(s)
 	}
 
 	driver, err := a.driverFor(runCtx, s)
@@ -756,6 +779,7 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 		})
 		return map[string]any{"stopReason": "end_turn"}, nil
 	}
+	a.resumeThread(s, driver)
 
 	modeConfig, ok := modes.Read(a.config.ModesPath)[mode]
 	if !ok {
@@ -883,7 +907,7 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 				emit(filter.Finish())
 			}
 			emit("\n\n" + refusalText(phrase, streamedAny))
-			s.rememberThreadURL(answer.URL)
+			a.rememberThread(s, answer.URL)
 			emit(dialogueLinkText(promptSet, answer.URL))
 			return map[string]any{"stopReason": "end_turn"}, nil
 		}
@@ -921,7 +945,7 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 				s.history = append(s.history, map[string]any{"user": text, "assistant": answer.Answer})
 				s.mu.Unlock()
 			}
-			s.rememberThreadURL(answer.URL)
+			a.rememberThread(s, answer.URL)
 			emit(dialogueLinkText(promptSet, answer.URL))
 			return map[string]any{"stopReason": "end_turn"}, nil
 		}
@@ -982,15 +1006,55 @@ func firstLine(text string) string {
 	return string(runes)
 }
 
-// rememberThreadURL keeps the address of the current dialogue, so /dialogue can
-// reopen it later without asking Google again.
-func (s *session) rememberThreadURL(value string) {
+// rememberThread keeps the address of the current dialogue in memory and on
+// disk: the binding is what reopens the conversation after an idle tab close or
+// a restart of Coddy.
+func (a *Agent) rememberThread(s *session, value string) {
 	if !aimode.IsThreadURL(value) {
 		return
 	}
 	s.mu.Lock()
 	s.threadURL = value
+	title := s.title
 	s.mu.Unlock()
+	saved, conflict, err := dialogues.Save(a.config.DialoguesPath, s.id, value, title)
+	if err != nil {
+		a.config.Log("Dialogue binding was not saved: " + err.Error())
+		return
+	}
+	if !saved && conflict != "" {
+		a.config.Log("Dialogue binding of this session is already held by " + conflict)
+	}
+}
+
+// resumeThread reopens the saved Google thread on a freshly attached tab. When
+// Google no longer has that conversation the turn continues in a new one, and
+// the person is told instead of silently losing the history.
+func (a *Agent) resumeThread(s *session, driver Driver) {
+	s.mu.Lock()
+	target := s.pendingResume
+	marker := s.resumeMarker
+	s.pendingResume = ""
+	s.mu.Unlock()
+	if !aimode.IsThreadURL(target) {
+		return
+	}
+	resumer, ok := driver.(ThreadResumer)
+	if !ok {
+		return
+	}
+	restored, err := resumer.ResumeThread(target, marker)
+	if err != nil {
+		a.config.Log("Dialogue resume failed: " + err.Error())
+	}
+	if restored {
+		return
+	}
+	a.update(s.id, map[string]any{
+		"sessionUpdate": "agent_message_chunk",
+		"content": map[string]any{"type": "text",
+			"text": "⚠️ Прежний диалог в Google AI Mode не открылся, продолжаю в новом — контекста прошлых ходов в нём нет.\n\n"},
+	})
 }
 
 // commandName is the name of a slash command the person sent instead of a
@@ -1046,6 +1110,38 @@ func (a *Agent) runDialogueCommand(ctx context.Context, s *session) (any, error)
 	return map[string]any{"stopReason": "end_turn"}, nil
 }
 
+// runSessionsCommand lists the saved Coddy-to-Google bindings, so the person can
+// see what will be reopened after a restart.
+func (a *Agent) runSessionsCommand(s *session) (any, error) {
+	emit := func(text string) {
+		a.update(s.id, map[string]any{
+			"sessionUpdate": "agent_message_chunk",
+			"content":       map[string]any{"type": "text", "text": text},
+		})
+	}
+	entries := dialogues.List(a.config.DialoguesPath)
+	if len(entries) == 0 {
+		emit("Сохранённых привязок нет: " + a.config.DialoguesPath +
+			" пуст. Привязка появится после первого ответа Google.")
+		return map[string]any{"stopReason": "end_turn"}, nil
+	}
+	lines := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		title := strings.TrimSpace(entry.Title)
+		if title == "" {
+			title = "(без названия)"
+		}
+		marker := ""
+		if entry.SessionID == s.id {
+			marker = " ← эта сессия"
+		}
+		lines = append(lines, fmt.Sprintf("- %s · %s%s\n  %s", title, entry.UpdatedAt, marker, entry.URL))
+	}
+	emit("Сохранённые привязки Coddy ↔ Google AI Mode (" + a.config.DialoguesPath + "):\n" +
+		strings.Join(lines, "\n"))
+	return map[string]any{"stopReason": "end_turn"}, nil
+}
+
 // resetDrivers drops the tabs every session was driving, so the next prompt
 // attaches a fresh one after the browser has been restarted.
 func (a *Agent) resetDrivers() {
@@ -1089,6 +1185,11 @@ func (a *Agent) driverFor(ctx context.Context, s *session) (Driver, error) {
 		return nil, fmt.Errorf("session was closed")
 	}
 	s.driver = driver
+	// A fresh tab starts on the AI Mode home page, so the saved thread has to be
+	// reopened before the next question goes out.
+	if aimode.IsThreadURL(s.threadURL) {
+		s.pendingResume = s.threadURL
+	}
 	s.mu.Unlock()
 	return driver, nil
 }
