@@ -432,6 +432,7 @@ HTTP-сервер:
 | `coddy-plan-*.plan.md` | если есть планы | Актуальные планы сессии. |
 | `coddy-session-state.json` | если есть goal/todo/планы | Цель, todo и имена планов. |
 | `coddy-conversation.md` | `GOODDY_HISTORY=attach` | Сжатая история Coddy. |
+| `coddy-request.md` | запрос длиннее `GOODDY_GOOGLE_PROMPT_MAX_CHARS` | Весь текст запроса целиком; в поле ввода остаётся короткий указатель на файл. |
 | `coddy-compacted-context.md` | при сжатии | Перенос контекста в новый диалог. |
 
 ---

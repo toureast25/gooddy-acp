@@ -1,6 +1,7 @@
 package aimode
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -105,6 +106,21 @@ func TestBlankURL(t *testing.T) {
 	}
 	if isBlankURL("https://www.google.com/aimode") {
 		t.Fatal("a real page must not be blank")
+	}
+}
+
+// The limit is a last resort: the error must tell the person what to do
+// instead of surfacing as a bare internal error.
+func TestOversizedPromptErrorIsActionable(t *testing.T) {
+	browser := &Browser{config: Config{MaxPromptChars: 4, Timeout: time.Minute, PollInterval: time.Millisecond}}
+	_, err := browser.AskContext(context.Background(), "12345", nil)
+	if err == nil {
+		t.Fatal("a prompt over the limit must fail")
+	}
+	for _, want := range []string{"5 символов", "при лимите 4", "GOODDY_GOOGLE_PROMPT_MAX_CHARS", "Приложите запрос файлом"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("err = %v", err)
+		}
 	}
 }
 

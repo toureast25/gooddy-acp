@@ -18,7 +18,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"gooddy-acp/internal/acp"
 	"gooddy-acp/internal/aimode"
@@ -727,11 +726,19 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 	if text == "" {
 		return nil, acp.Errorf(-32602, "Prompt has no text")
 	}
-	if a.config.MaxPromptChars > 0 && utf8.RuneCountInString(text) > a.config.MaxPromptChars {
-		return nil, acp.Errorf(-32602,
-			"Google AI Mode text exceeds the %d-character limit. Shorten the request or provide the details as attachments.",
-			a.config.MaxPromptChars)
+	// Coddy compacts a long conversation and resends the transcript as a plain
+	// user message. It travels as a file, as in the Node provider, so the real
+	// question stays the prompt and the transcript never eats the input limit.
+	if history, message, ok := splitHistoryPrompt(text); ok {
+		if a.config.HistoryMode != "drop" {
+			attachments = append([]aimode.Attachment{conversationAttachment(history)}, attachments...)
+		}
+		text = message
 	}
+	// A request longer than the input limit is not refused: the whole text goes
+	// as coddy-request.md and the field carries only a short pointer.
+	limit := a.config.MaxPromptChars
+	over := overPromptLimit(text, limit)
 
 	s.mu.Lock()
 	if s.active {
@@ -828,9 +835,15 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 		s.mu.Unlock()
 		compacted := compaction.Apply(history, compactionSettings(), promptSet)
 		if round == 0 {
+			if over {
+				roundAttachments = append(roundAttachments, requestFile(text))
+			}
 			roundAttachments = append(roundAttachments, requestAttachment(
 				buildRequestDocument(promptSet, toolList, text, s.cwd, len(roundAttachments) > 0, nil, compacted)))
 			turnPrompt = text
+			if over {
+				turnPrompt = pointerPrompt
+			}
 		} else {
 			// A follow-up in a dialogue that has just answered is unreliable —
 			// the input sometimes never accepts the text — so the round starts
@@ -841,9 +854,19 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 			// The full results stay in the request document, while the short
 			// form in the prompt keeps the round self-contained even when the
 			// attachment upload is the part Google stalls on.
+			if over {
+				roundAttachments = append(roundAttachments, requestFile(text))
+			}
 			roundAttachments = append(roundAttachments, requestAttachment(
 				buildRequestDocument(promptSet, toolList, text, s.cwd, len(roundAttachments) > 0, pending, compacted)))
-			turnPrompt = followUpPrompt(promptSet, text, pending)
+			// The whole task travels in the request document on every round, so
+			// a long request is referenced by the same pointer instead of being
+			// pasted into the input field again.
+			question := text
+			if over {
+				question = pointerPrompt
+			}
+			turnPrompt = followUpPrompt(promptSet, question, pending)
 		}
 
 		streamedAny := false
@@ -864,10 +887,17 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 				streamedAny = false
 			}
 			attemptAttachments := roundAttachments
+			attemptPrompt := turnPrompt
 			if attempt > 0 {
 				attemptAttachments = nil
+				if over {
+					// Without the file the pointer would promise an attachment
+					// that is not there: send the request text instead, cut to
+					// the limit and marked as cut.
+					attemptPrompt = inlineFallbackPrompt(promptSet, text, limit, round, pending)
+				}
 			}
-			answer, promptErr = driver.Prompt(runCtx, turnPrompt, attemptAttachments, func(delta string) {
+			answer, promptErr = driver.Prompt(runCtx, attemptPrompt, attemptAttachments, func(delta string) {
 				if strings.TrimSpace(delta) != "" {
 					streamedAny = true
 				}

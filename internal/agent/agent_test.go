@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"gooddy-acp/internal/acp"
 	"gooddy-acp/internal/aimode"
@@ -267,15 +268,48 @@ func TestEmptyPromptIsRejected(t *testing.T) {
 	}
 }
 
-func TestLongPromptIsRejected(t *testing.T) {
-	agent, _ := newAgent(t, &fakeFactory{})
+func TestLongPromptGoesAsAFile(t *testing.T) {
+	driver := &fakeDriver{answer: "Готово."}
+	agent, _ := newAgent(t, &fakeFactory{driver: driver})
 	sessionID := newSession(t, agent)
-	_, err := agent.Request(context.Background(), "session/prompt", map[string]any{
-		"sessionId": sessionID, "prompt": strings.Repeat("x", 9000),
+	text := strings.TrimSpace(strings.Repeat("строка длинного запроса\n", 600))
+	if utf8.RuneCountInString(text) <= 8192 {
+		t.Fatalf("the test prompt is only %d characters", utf8.RuneCountInString(text))
+	}
+
+	result, err := agent.Request(context.Background(), "session/prompt", map[string]any{
+		"sessionId": sessionID, "prompt": text,
 	})
-	rpcError, ok := err.(*acp.Error)
-	if !ok || rpcError.Code != -32602 || !strings.Contains(rpcError.Message, "8192") {
-		t.Fatalf("err = %v", err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jsonx.String(jsonx.Field(result, "stopReason")) != "end_turn" {
+		t.Fatalf("result = %v", result)
+	}
+	// The input field carries only the pointer; the whole text travels as a file.
+	if driver.prompts[0] != pointerPrompt {
+		t.Fatalf("prompt = %q", driver.prompts[0])
+	}
+	for _, name := range attachmentNames(driver.attachments[0]) {
+		if name == "coddy-request.md" {
+			break
+		}
+		if name == "gooddy-request.json" {
+			t.Fatalf("the readable request file must come before the technical one: %v", attachmentNames(driver.attachments[0]))
+		}
+	}
+	file := findAttachment(driver.attachments[0], "coddy-request.md")
+	if file == nil || string(file.Data) != text {
+		t.Fatalf("coddy-request.md does not hold the whole prompt: %v", attachmentNames(driver.attachments[0]))
+	}
+	// The full text still reaches the session title, the history and the
+	// technical request document.
+	if !strings.Contains(agent.findSession(sessionID).title, "строка длинного запроса") {
+		t.Fatalf("session title = %q", agent.findSession(sessionID).title)
+	}
+	request := findAttachment(driver.attachments[0], "gooddy-request.json")
+	if request == nil || !strings.Contains(string(request.Data), "строка длинного запроса") {
+		t.Fatalf("the request document lost the prompt: %v", attachmentNames(driver.attachments[0]))
 	}
 }
 

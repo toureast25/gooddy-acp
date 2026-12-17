@@ -482,7 +482,9 @@ func (b *Browser) AskAttachments(ctx context.Context, prompt string, attachments
 		return Result{}, err
 	}
 	if b.config.MaxPromptChars > 0 && utf8.RuneCountInString(prompt) > b.config.MaxPromptChars {
-		return Result{}, fmt.Errorf("prompt is longer than the configured %d-character limit", b.config.MaxPromptChars)
+		return Result{}, fmt.Errorf(
+			"Google AI Mode: текст запроса %d символов при лимите %d (GOODDY_GOOGLE_PROMPT_MAX_CHARS). Приложите запрос файлом или сократите его",
+			utf8.RuneCountInString(prompt), b.config.MaxPromptChars)
 	}
 	if strings.TrimSpace(prompt) == "" {
 		return Result{}, errors.New("prompt is empty")
