@@ -49,7 +49,334 @@ const sendPicker = `
   const __send = __buttons.filter((el) => __visible(el) && !el.disabled && /^(?:отправить|send|submit)$/i.test(__nameOf(el))).sort((left, right) => __area(right) - __area(left))[0] || null;
 `
 
-const snapshotScript = `(() => {
+// markdownSource is the page-side serializer of one answer block. It mirrors
+// gooddyMarkdownOf in src/page-markdown.js: the answer DOM is a soup of
+// div/span elements, so the computed display value is the only reliable way to
+// tell a paragraph from an inline run. The source is embedded into
+// snapshotScript and must stay a plain function declaration without backticks
+// or template literals.
+const markdownSource = `function gooddyMarkdownOf(root) {
+    const FENCE = String.fromCharCode(96, 96, 96);
+    // A code block reaches the DOM twice in some layouts (a visible copy and an
+    // accessible one), and both must not become two fences.
+    const seenCode = {};
+    const SKIP = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, SVG: 1, BUTTON: 1, TEXTAREA: 1, SELECT: 1, INPUT: 1, TEMPLATE: 1, CANVAS: 1, VIDEO: 1, AUDIO: 1 };
+    const BLOCK_DISPLAY = /^(block|flow-root|list-item|flex|grid|table|table-row|table-cell|table-caption|table-row-group|table-header-group)$/;
+    const displayOf = (el) => {
+        try { return String(getComputedStyle(el).display || ''); } catch (error) { return ''; }
+    };
+    const styleOf = (el) => {
+        try { return getComputedStyle(el); } catch (error) { return null; }
+    };
+    const kidsOf = (el) => {
+        if (el.shadowRoot && el.shadowRoot.childNodes && el.shadowRoot.childNodes.length) return el.shadowRoot.childNodes;
+        return el.childNodes;
+    };
+    // Code and tables are content even when Google wraps them in a decorative
+    // aria-hidden copy, so aria-hidden is the one hiding rule they override.
+    const hasCode = (el) => {
+        if (!el || el.nodeType !== 1) return false;
+        const inside = (scope) => {
+            try { return Boolean(scope.querySelector && scope.querySelector('pre, code, table')); } catch (error) { return false; }
+        };
+        return inside(el) || Boolean(el.shadowRoot && inside(el.shadowRoot));
+    };
+    const hidden = (el) => {
+        if (!el || el.nodeType !== 1) return false;
+        if (el.hidden) return true;
+        const style = styleOf(el);
+        if (style) {
+            if (String(style.display || '') === 'none') return true;
+            if (String(style.visibility || '') === 'hidden') return true;
+        }
+        if (el.getAttribute('aria-hidden') === 'true') return !hasCode(el);
+        return false;
+    };
+    // A display:contents wrapper paints nothing, so it is a paragraph boundary
+    // but never a block of its own.
+    const isBlock = (el) => {
+        const display = displayOf(el);
+        return display === 'contents' || BLOCK_DISPLAY.test(display);
+    };
+    const roleOf = (el) => String(el.getAttribute('role') || '').toLowerCase();
+    const clean = (value) => String(value || '').replace(/[ \t\u00a0]+/g, ' ').replace(/\s+\n/g, '\n').trim();
+    const oneLine = (value) => clean(value).replace(/\s*\n\s*/g, ' ');
+
+    const imageText = (el) => {
+        const alt = clean(el.getAttribute('alt') || '');
+        const src = String(el.getAttribute('src') || el.currentSrc || '');
+        const width = Number(el.naturalWidth || el.width || 0);
+        const height = Number(el.naturalHeight || el.height || 0);
+        if (width && height && width <= 40 && height <= 40) return '';
+        if (/^https?:/i.test(src)) return '![' + alt + '](' + src + ')';
+        return '';
+    };
+
+    const toolFence = (code) => {
+        const text = String(code || '').trim();
+        if (!/^[\[{]/.test(text)) return '';
+        try {
+            const payload = JSON.parse(text);
+            const items = Array.isArray(payload) ? payload : [payload];
+            const looksLikeTool = items.some((item) => item && typeof item === 'object' && (typeof item.tool === 'string' || typeof item.name === 'string'));
+            return looksLikeTool ? 'gooddy-tools' : 'json';
+        } catch (error) {
+            return '';
+        }
+    };
+
+    const textOf = (el) => String(el.innerText || el.textContent || '').replace(/\n+$/, '');
+    const whiteSpaceOf = (el) => {
+        const style = styleOf(el);
+        return style ? String(style.whiteSpace || '') : '';
+    };
+    const languageOf = (el) => {
+        const pattern = /language-([A-Za-z0-9+#._-]+)/i;
+        const code = el.tagName === 'CODE' ? el : (el.querySelector ? el.querySelector('code') : null);
+        const holder = el.querySelector ? el.querySelector('[class*="language" i]') : null;
+        const sources = [el, code, holder];
+        for (const source of sources) {
+            if (!source || !source.getAttribute) continue;
+            const match = pattern.exec(String(source.getAttribute('class') || ''));
+            if (match) return match[1].toLowerCase();
+        }
+        // Google prints the language as a short label next to the block ("bsl").
+        if (!el.children) return '';
+        for (const child of el.children) {
+            if (child.querySelector && child.querySelector('pre, code')) continue;
+            const label = String(child.innerText || child.textContent || '').trim();
+            if (label && label.length <= 20 && /^[A-Za-z0-9+#._-]+$/.test(label)) return label.toLowerCase();
+        }
+        return '';
+    };
+    // codeBlockOf recognises a block of code in every shape Google has used: a
+    // <pre>, a multi-line <code>, and a container marked as code that draws the
+    // lines with white-space instead of a <pre>.
+    const codeBlockOf = (el) => {
+        const tag = el.tagName;
+        if (tag === 'PRE') return { text: textOf(el), lang: languageOf(el) };
+        if (tag === 'CODE') {
+            const text = textOf(el);
+            return text.indexOf('\n') >= 0 ? { text: text, lang: languageOf(el) } : null;
+        }
+        const className = String(el.getAttribute('class') || '');
+        const codeLike = /(?:^|[-_])(?:code|codeblock|highlight|syntax)(?:[-_]|$)/i.test(className);
+        const preformatted = whiteSpaceOf(el) === 'pre';
+        if (!codeLike && !preformatted) return null;
+        const pre = el.querySelector ? el.querySelector('pre') : null;
+        if (pre) return { text: textOf(pre), lang: languageOf(el) || languageOf(pre) };
+        const code = el.querySelector ? el.querySelector('code') : null;
+        if (code && textOf(code)) return { text: textOf(code), lang: languageOf(el) || languageOf(code) };
+        const text = textOf(el);
+        if (!text) return null;
+        if (!codeLike && text.indexOf('\n') < 0) return null;
+        return { text: text, lang: languageOf(el) };
+    };
+    // labelOf reads Google's language label ("bsl") printed next to a code
+    // block. It is chrome, so it becomes the fence language instead of a line.
+    const labelOf = (el) => {
+        if (!el || el.nodeType !== 1) return '';
+        const text = String(el.innerText || el.textContent || '').trim();
+        if (!text || text.length > 20 || !/^[A-Za-z0-9+#._-]+$/.test(text)) return '';
+        return text.toLowerCase();
+    };
+    const isCodeElement = (el) => {
+        if (!el || el.nodeType !== 1) return false;
+        if (el.tagName === 'PRE') return true;
+        return Boolean(codeBlockOf(el));
+    };
+    const renderCode = (el, langHint) => {
+        const block = codeBlockOf(el);
+        if (!block) return '';
+        let code = String(block.text || '');
+        let lang = String(block.lang || langHint || '');
+        const lines = code.split('\n');
+        // The language label is page chrome, not the first line of the code.
+        if (lang && lines.length > 1 && lines[0].trim().toLowerCase() === lang) {
+            lines.shift();
+            code = lines.join('\n');
+        }
+        if (!code.trim()) return '';
+        if (!lang) lang = toolFence(code);
+        const key = code.trim();
+        if (seenCode[key]) return '';
+        seenCode[key] = true;
+        return FENCE + lang + '\n' + code.replace(/\n+$/, '') + '\n' + FENCE;
+    };
+
+    const renderTable = (el) => {
+        const rows = Array.from(el.querySelectorAll('tr')).filter((row) => !hidden(row));
+        if (!rows.length) return '';
+        const cellsOf = (row) => Array.from(row.children)
+            .filter((cell) => /^(TD|TH)$/.test(cell.tagName))
+            .map((cell) => oneLine(renderChildren(cell, 0)).replace(/\|/g, '\\|'));
+        const header = cellsOf(rows[0]);
+        if (!header.length) return '';
+        const lines = ['| ' + header.join(' | ') + ' |', '| ' + header.map(() => '---').join(' | ') + ' |'];
+        for (const row of rows.slice(1)) {
+            const cells = cellsOf(row);
+            if (cells.length) lines.push('| ' + cells.join(' | ') + ' |');
+        }
+        return lines.join('\n');
+    };
+
+    const renderList = (el, depth) => {
+        const ordered = el.tagName === 'OL';
+        const items = Array.from(el.children).filter((child) => child.tagName === 'LI' || roleOf(child) === 'listitem');
+        const pad = '   '.repeat(depth);
+        const lines = [];
+        let index = Number(el.getAttribute('start') || 1);
+        for (const item of items) {
+            if (hidden(item)) continue;
+            const body = renderChildren(item, depth + 1);
+            if (!body) continue;
+            const marker = ordered ? (index++) + '. ' : '- ';
+            const bodyLines = body.split('\n');
+            lines.push(pad + marker + bodyLines[0]);
+            for (const line of bodyLines.slice(1)) lines.push(line ? pad + '   ' + line : '');
+        }
+        return lines.join('\n');
+    };
+
+    const renderHeading = (el, depth) => {
+        const tag = el.tagName;
+        let level = /^H[1-6]$/.test(tag) ? Number(tag.slice(1)) : Number(el.getAttribute('aria-level') || 0);
+        if (!level || level < 1 || level > 6) level = 3;
+        const text = oneLine(renderChildren(el, depth));
+        return text ? '#'.repeat(level) + ' ' + text : '';
+    };
+
+    const renderBlock = (el, depth) => {
+        const tag = el.tagName;
+        const role = roleOf(el);
+        if (SKIP[tag] || hidden(el)) return '';
+        // A button-like wrapper is page chrome, but Google also makes the whole
+        // code block clickable, so its content still has to be read.
+        if (role === 'button' || role === 'dialog' || role === 'toolbar' || role === 'tablist' || role === 'tab') {
+            if (!hasCode(el)) return '';
+        }
+        if (tag === 'HR') return '---';
+        const code = renderCode(el);
+        if (code) return code;
+        if (tag === 'PRE') return '';
+        if (tag === 'TABLE') return renderTable(el);
+        if (tag === 'UL' || tag === 'OL' || role === 'list') return renderList(el, depth);
+        if (/^H[1-6]$/.test(tag) || role === 'heading') return renderHeading(el, depth);
+        if (tag === 'BLOCKQUOTE') {
+            const body = renderChildren(el, depth);
+            return body ? body.split('\n').map((line) => (line ? '> ' + line : '>')).join('\n') : '';
+        }
+        return renderChildren(el, depth);
+    };
+
+    const renderInline = (el, depth) => {
+        const tag = el.tagName;
+        if (SKIP[tag] || hidden(el)) return '';
+        if (roleOf(el) === 'button' && !hasCode(el)) return '';
+        if (tag === 'BR') return '\n';
+        if (tag === 'IMG') return imageText(el);
+        if (tag === 'CODE') {
+            const text = oneLine(el.textContent);
+            const block = renderCode(el);
+            if (block) return block;
+            const tick = String.fromCharCode(96);
+            return text ? tick + text + tick : '';
+        }
+        if (tag === 'A') {
+            const text = oneLine(renderChildren(el, depth));
+            const href = String(el.href || el.getAttribute('href') || '');
+            return text && /^https?:/i.test(href) ? '[' + text + '](' + href + ')' : text;
+        }
+        const inner = renderChildren(el, depth);
+        if (tag === 'B' || tag === 'STRONG') return inner ? '**' + inner + '**' : '';
+        if (tag === 'I' || tag === 'EM') return inner ? '*' + inner + '*' : '';
+        return inner;
+    };
+
+    const renderChildren = (el, depth) => {
+        const parts = [];
+        let inline = '';
+        let previous = null;
+        const flush = () => {
+            const text = inline.replace(/[ \t]+\n/g, '\n').replace(/^\n+|\n+$/g, '');
+            if (text.trim()) parts.push(text);
+            inline = '';
+        };
+        for (const child of kidsOf(el)) {
+            if (child.nodeType === 3) {
+                inline += String(child.nodeValue || '').replace(/[ \t\r\n\u00a0]+/g, ' ');
+                continue;
+            }
+            if (child.nodeType !== 1) continue;
+            if (SKIP[child.tagName] || hidden(child)) continue;
+            if (isBlock(child) && child.tagName !== 'IMG') {
+                flush();
+                // The language label is a block of its own before the code, so it
+                // is taken from the previous sibling and removed from the text.
+                const hint = isCodeElement(child) ? labelOf(previous) : '';
+                const block = hint ? (renderCode(child, hint) || renderBlock(child, depth)) : renderBlock(child, depth);
+                if (block && hint && parts.length && oneLine(parts[parts.length - 1]) === hint) parts.pop();
+                if (block) parts.push(block);
+                previous = child;
+                continue;
+            }
+            inline += renderInline(child, depth);
+            previous = child;
+        }
+        flush();
+        return parts.join('\n\n');
+    };
+
+    // Google prints the language of a code block as a short paragraph right
+    // before it ("bsl"). That paragraph is chrome: it becomes the fence language
+    // and disappears from the answer text.
+    const attachLanguageLabels = (markdown) => {
+        const lines = markdown.split('\n');
+        const out = [];
+        let open = false;
+        for (const line of lines) {
+            const trimmed = line.trim();
+            if (trimmed.indexOf(FENCE) === 0) {
+                if (open) {
+                    open = false;
+                    out.push(line);
+                    continue;
+                }
+                open = true;
+                if (trimmed === FENCE) {
+                    let cursor = out.length - 1;
+                    while (cursor >= 0 && !out[cursor].trim()) cursor--;
+                    const candidate = cursor >= 0 ? out[cursor].trim() : '';
+                    if (candidate && candidate.length <= 20 && /^[A-Za-z0-9+#._-]+$/.test(candidate)) {
+                        out.splice(cursor, 1);
+                        while (out.length && !out[out.length - 1].trim()) out.pop();
+                        out.push(FENCE + candidate.toLowerCase());
+                        continue;
+                    }
+                }
+                out.push(line);
+                continue;
+            }
+            out.push(line);
+        }
+        return out.join('\n');
+    };
+
+    return attachLanguageLabels(renderChildren(root, 0).replace(/\n{3,}/g, '\n\n').trim());
+}`
+
+// answerRootPicker resolves the heading of the latest answer, the container it
+// sits in and the answer block around it. The snapshot and the inspection
+// scripts share it so a diagnostic report describes the nodes the provider
+// actually reads.
+const answerRootPicker = `
+  const __heads = Array.from(document.querySelectorAll('h3[data-ignore-copy]'));
+  const __head = __heads.length ? __heads[__heads.length - 1] : null;
+  const __parent = __head && __head.parentElement ? __head.parentElement : null;
+  const __aimc = __head && typeof __head.closest === 'function' ? __head.closest('[data-subtree="aimc"]') : null;
+`
+
+const snapshotScript = `(() => {` + markdownSource + `
   const visible = (el) => {
     if (!el) return false;
     const rect = el.getBoundingClientRect();
@@ -84,16 +411,40 @@ const snapshotScript = `(() => {
   const head = heads.length ? heads[heads.length - 1] : null;
   let heading = '';
   let answer = '';
+  let markdown = '';
   let complete = false;
   if (head) {
     heading = (head.innerText || head.textContent || '').trim();
-    complete = head.getAttribute('data-complete') === 'true';
-    const parent = head.parentElement;
-    if (parent) {
-      answer = Array.from(parent.querySelectorAll('[data-subtree="aimfl"]'))
+    const root = head.parentElement;
+    complete = head.getAttribute('data-complete') === 'true'
+      && !!root && root.getAttribute('data-complete') === 'true';
+    if (root) {
+      answer = Array.from(root.querySelectorAll('[data-subtree="aimfl"]'))
         .map((el) => (el.innerText || el.textContent || '').trim())
         .filter(Boolean)
         .join('\n');
+      // A code block is sometimes rendered by a container next to the answer
+      // text instead of inside it. Widening the root up to the answer block
+      // keeps such a block from disappearing without touching the normal case.
+      let used = root;
+      const block = typeof head.closest === 'function' ? head.closest('[data-subtree="aimc"]') : null;
+      if (block) {
+        const stray = Array.from(block.querySelectorAll('pre')).filter((el) => {
+          if (root.contains(el)) return false;
+          const position = head.compareDocumentPosition(el);
+          return Boolean(position & 4);
+        });
+        if (stray.length) {
+          let wider = root;
+          while (wider && !wider.contains(stray[0])) wider = wider.parentElement;
+          if (wider) used = wider;
+        }
+      }
+      try {
+        markdown = gooddyMarkdownOf(used);
+      } catch (error) {
+        markdown = '';
+      }
     }
   }
   return {
@@ -103,6 +454,7 @@ const snapshotScript = `(() => {
     text: text,
     heading: heading,
     answer: answer,
+    markdown: markdown,
     complete: complete,
     inputFound: !!input,
     inputTag: input ? input.tagName.toLowerCase() : '',

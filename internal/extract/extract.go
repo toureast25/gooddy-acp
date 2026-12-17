@@ -58,11 +58,17 @@ func containerText(heading *Node, selectors Selectors) string {
 // under it up to the last footer, exactly like extractLatestResponse on the
 // Node side. A file card or "Попробовать без персонализации" can appear in the
 // middle of an answer, so the last footer ends it and earlier footer lines are
-// skipped as UI chrome.
+// skipped as UI chrome. Lines inside a fenced code block are never a heading,
+// a footer or UI chrome: a code block may contain those words, and cutting at
+// one of them would drop the rest of the code.
 func LatestResponse(pageText string, selectors Selectors) string {
 	lines := strings.Split(strings.ReplaceAll(pageText, "\r", ""), "\n")
+	fenced := fenceMask(lines)
 	start := -1
 	for index, line := range lines {
+		if fenced[index] {
+			continue
+		}
 		if selectors.HeadingPattern.MatchString(headingLine(line)) {
 			start = index
 		}
@@ -73,6 +79,9 @@ func LatestResponse(pageText string, selectors Selectors) string {
 	end := len(lines)
 	footer := -1
 	for index := start + 1; index < len(lines); index++ {
+		if fenced[index] {
+			continue
+		}
 		if selectors.FooterPattern.MatchString(headingLine(lines[index])) {
 			footer = index
 		}
@@ -82,7 +91,7 @@ func LatestResponse(pageText string, selectors Selectors) string {
 	}
 	kept := make([]string, 0, end-start)
 	for index := start + 1; index < end; index++ {
-		if selectors.FooterPattern.MatchString(headingLine(lines[index])) {
+		if !fenced[index] && selectors.FooterPattern.MatchString(headingLine(lines[index])) {
 			continue
 		}
 		kept = append(kept, lines[index])

@@ -21,18 +21,21 @@ func isArtifactLine(line string) bool {
 // CleanAnswerText removes a trailing Google file card from an answer.
 func CleanAnswerText(text string) string {
 	lines := strings.Split(strings.ReplaceAll(text, "\r", ""), "\n")
+	// A code block may print "Показать больше" or "Ваш файл" as code, so only
+	// lines outside a fence can be the card.
+	fenced := fenceMask(lines)
 	end := len(lines)
 	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
 		end--
 	}
 	start := end
-	for start > 0 && (isArtifactLine(lines[start-1]) || strings.TrimSpace(lines[start-1]) == "") {
+	for start > 0 && ((!fenced[start-1] && isArtifactLine(lines[start-1])) || strings.TrimSpace(lines[start-1]) == "") {
 		start--
 	}
 	trailing := lines[start:end]
 	hasArtifact := false
-	for _, line := range trailing {
-		if isArtifactLine(line) {
+	for offset, line := range trailing {
+		if !fenced[start+offset] && isArtifactLine(line) {
 			hasArtifact = true
 			break
 		}
