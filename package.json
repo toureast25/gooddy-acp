@@ -8,13 +8,16 @@
     "gooddy-acp": "bin/gooddy-acp.js"
   },
   "scripts": {
-    "start": "node bin/gooddy-acp.js",
-    "setup": "node bin/gooddy-acp.js setup",
-    "doctor": "node bin/gooddy-acp.js doctor",
+    "build": "go build -o dist/gooddy.exe ./cmd/gooddy",
+    "start": "dist/gooddy.exe acp",
+    "setup": "dist/gooddy.exe setup",
+    "doctor": "dist/gooddy.exe doctor",
     "runtime": "node bin/build-runtime.js",
     "coddy-prompts": "node bin/extract-coddy-prompts.js",
     "test": "node --test \"test/*.test.js\"",
-    "test:live": "node --test test/live-google.test.js"
+    "test:go": "go test ./...",
+    "test:live": "node --test test/live-google.test.js",
+    "test:scenarios": "node test/live-scenarios/run.js"
   },
   "engines": {
     "node": ">=20"

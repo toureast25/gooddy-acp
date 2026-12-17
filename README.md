@@ -22,8 +22,10 @@ ACP-провайдер для Coddy: даёт модель `gooddy/google-ai-mod
 
 ## Требования
 
-- Node.js 20 или новее. Портативный runtime скачивается по требованию
-  (`gooddy-acp runtime`), если подходящего Node на машине нет.
+- Windows x64/ARM64. Провайдер — один статический бинарник `dist\gooddy.exe`;
+  Node.js для работы не нужен.
+- Go 1.27 или новее — только для сборки из исходников. `install.cmd` скачивает
+  портативный Go в `%LOCALAPPDATA%\gooddy-go`, если его нет на машине.
 - Chrome или Chromium.
 - Coddy с поддержкой ACP-провайдеров.
 
@@ -33,46 +35,50 @@ ACP-провайдер для Coddy: даёт модель `gooddy/google-ai-mod
 .\install.cmd
 ```
 
-Или вручную, если Node уже стоит:
+Установщик собирает `dist\gooddy.exe` (если Go уже есть или скачан), запускает
+`gooddy.exe setup` и прописывает провайдера с моделью в `~/.coddy/config.yaml`.
+
+Вручную:
 
 ```powershell
-node bin\gooddy-acp.js setup
+go build -o dist\gooddy.exe .\cmd\gooddy
+.\dist\gooddy.exe setup
 ```
 
-`setup` прописывает провайдера и модель в `~/.coddy/config.yaml`, создаёт файлы
-режимов и промптов и перезагружает живой конфиг Coddy. Подробности — в
-[INSTALL.md](INSTALL.md).
+Подробности и параметры — в [INSTALL.md](INSTALL.md).
 
 ## Команды
 
 | Команда | Что делает |
 |---|---|
-| `gooddy-acp setup` | зарегистрировать провайдера и модель в Coddy |
-| `gooddy-acp doctor` | проверить Chrome и DevTools-порт |
-| `gooddy-acp inspect [вопрос]` | снять реальную структуру страницы ответа (диагностика разметки) |
-| `gooddy-acp inspect --save` | обновить фикстуру `test/fixtures/google-aimode.html` |
-| `gooddy-acp recover` | восстановить ответ из Google по ledger сообщений |
-| `gooddy-acp runtime` | скачать портативный Node (запасной рантайм) |
-| `gooddy-acp acp` | запустить ACP-сервер; так его запускает Coddy |
+| `gooddy.exe setup` | зарегистрировать провайдера и модель в Coddy |
+| `gooddy.exe doctor` | проверить бинарник, Chrome и DevTools-порт |
+| `gooddy.exe inspect [вопрос]` | снять реальную структуру страницы ответа (диагностика разметки) |
+| `gooddy.exe inspect --save` | обновить фикстуру `test/fixtures/google-aimode.html` |
+| `gooddy.exe recover` | восстановить ответ из Google по ledger сообщений |
+| `gooddy.exe runtime` | показать путь к бинарнику и версию Go |
+| `gooddy.exe acp` | запустить ACP-сервер; так его запускает Coddy |
 
 ## Тесты
 
 ```powershell
 npm test                                     # 251 тест на заглушках, без сети
+go test ./...                                # Go-тесты, включая фикстуру разметки
 $env:GOODDY_LIVE_TEST=1; npm run test:live   # настоящий обмен с Google AI Mode
+node test/live-scenarios/run.js              # 6 живых агентных сценариев
 ```
 
-Живой тест открывает Chrome, задаёт два вопроса и проверяет, что второе сообщение
-продолжается в той же вкладке. Без `GOODDY_LIVE_TEST=1` он пропускается.
+Node.js 20+ нужен только для этих тестов. Живые тесты открывают Chrome и
+расходуют лимит Google AI Mode, поэтому запускаются только явно.
 
 ## Документация
 
-- [INSTALL.md](INSTALL.md) — установка, варианты Node, живая проверка.
+- [INSTALL.md](INSTALL.md) — установка, сборка Go-бинарника, живая проверка.
 - [CAPABILITIES.md](CAPABILITIES.md) — режимы, инструменты, диагностика разметки.
 - [ENVIRONMENT.md](ENVIRONMENT.md) — переменные окружения и их значения по умолчанию.
 
 ## Статус
 
 Экспериментальный провайдер. Разметка Google AI Mode меняется, поэтому перед
-обновлением стоит прогнать `npm test`: контрактный тест на фикстуре реальной
-страницы показывает, какие селекторы перестали совпадать.
+обновлением стоит прогнать `go test ./...` и `npm test`: контрактный тест на
+фикстуре реальной страницы показывает, какие селекторы перестали совпадать.

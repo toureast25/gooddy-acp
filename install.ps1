@@ -1,43 +1,73 @@
 param(
-    [string]$NodeMsi = '',
-    [string]$NodeVersion = 'v24.20.0',
-    [switch]$Portable
+    [string]$GoVersion = '1.27.4',
+    [string]$GoZip = '',
+    [string]$GoExe = '',
+    [switch]$Force
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$binary = Join-Path $root 'dist\gooddy.exe'
 
-function Get-NodeMajor {
+# The provider is a single Go binary. Node is only needed by the test suite and
+# by the legacy implementation that still lives in src/ and bin/; it is not
+# needed to build or run the provider itself.
+
+function Find-Go {
+    if ($GoExe) {
+        if (-not (Test-Path $GoExe)) { throw "Go executable not found: $GoExe" }
+        return $GoExe
+    }
+    $command = Get-Command go -ErrorAction SilentlyContinue
+    if ($command) { return $command.Source }
+    $cached = Join-Path $env:LOCALAPPDATA 'gooddy-go\go\bin\go.exe'
+    if (Test-Path $cached) { return $cached }
+    return ''
+}
+
+function Install-Go {
+    $arch = 'amd64'
+    if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { $arch = 'arm64' }
+    $cache = Join-Path $env:LOCALAPPDATA 'gooddy-go'
+    New-Item -ItemType Directory -Force -Path $cache | Out-Null
+    $zip = $GoZip
+    if (-not $zip) {
+        $zip = Join-Path $cache ("go-$GoVersion-windows-$arch.zip")
+    }
+    if (-not (Test-Path $zip)) {
+        $url = "https://go.dev/dl/go$GoVersion.windows-$arch.zip"
+        Write-Host "Downloading $url"
+        Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+    }
+    Write-Host "Extracting Go $GoVersion"
+    Expand-Archive -Path $zip -DestinationPath $cache -Force
+    $go = Join-Path $cache 'go\bin\go.exe'
+    if (-not (Test-Path $go)) { throw "The Go archive did not contain go\bin\go.exe: $zip" }
+    return $go
+}
+
+$go = Find-Go
+if (-not $go) {
+    if ((Test-Path $binary) -and -not $Force) {
+        Write-Host "Go is not installed; using the existing $binary"
+    } else {
+        $go = Install-Go
+    }
+}
+
+if ($go) {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $binary) | Out-Null
+    Write-Host "Building $binary"
+    Push-Location $root
     try {
-        $value = (& node -v) 2>$null
-        if ($value -match '^v(\d+)\.') { return [int]$Matches[1] }
-    } catch {}
-    return 0
-}
-
-# A Node-compatible runtime cannot be a few megabytes: V8 and the Node API
-# surface alone are tens of megabytes. The installer therefore uses the
-# standard Node.js installation when it is missing or too old, and the
-# portable runtime in runtime/ as the offline fallback.
-if (-not $Portable -and (Get-NodeMajor) -lt 22) {
-    $msi = $NodeMsi
-    if (-not $msi) {
-        $msi = Join-Path $env:TEMP ("node-$NodeVersion-x64.msi")
-        if (-not (Test-Path $msi)) {
-            $url = "https://nodejs.org/dist/$NodeVersion/node-$NodeVersion-x64.msi"
-            Write-Host "Downloading $url"
-            Invoke-WebRequest -Uri $url -OutFile $msi -UseBasicParsing
-        }
-    }
-    Write-Host "Installing Node.js from $msi"
-    $process = Start-Process msiexec.exe -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart') -Wait -PassThru
-    if ($process.ExitCode -ne 0) {
-        Write-Warning "msiexec exited with $($process.ExitCode); falling back to the portable runtime"
+        & $go build -o $binary .\cmd\gooddy
+        if ($LASTEXITCODE -ne 0) { throw "go build exited with $LASTEXITCODE" }
+    } finally {
+        Pop-Location
     }
 }
 
-if ((Get-NodeMajor) -ge 22) {
-    & node "$root\bin\gooddy-acp.js" setup
-} else {
-    Write-Host 'Node.js is unavailable; using the bundled portable runtime'
-    & "$root\bin\ensure-runtime.cmd" setup
+if (-not (Test-Path $binary)) {
+    throw "No provider binary: install Go $GoVersion or put gooddy.exe in dist\\"
 }
+
+& $binary setup @args

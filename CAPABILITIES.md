@@ -79,33 +79,30 @@ Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" |
 
 ---
 
-## Node: системный, с портативным запасным
+## Среда выполнения: один Go-бинарник
 
-Провайдер — обычная Node-программа, поэтому работает на том Node, который уже
-есть на машине (нужна версия 20 или новее). `setup` прописывает в
-`providers[].acp.command` путь именно к нему: на этой машине это
-`C:/Program Files/nodejs/node.exe` (v24.20.0). Второй копии Node в проекте нет.
+Провайдер собран на Go и поставляется как `dist\gooddy.exe` — статический
+бинарник около 5,5 МБ. Он не требует Node.js, V8 или внешнего рантайма:
+`setup` прописывает в `providers[].acp.command` путь именно к этому файлу и
+`args: ["acp"]`.
 
-`runtime/node.exe` (~89 МБ) — только запасной вариант для машины, где
-подходящего Node нет. Порядок выбора (`resolveNode()` в `src/runtime.js`):
+Собрать бинарник можно установщиком (`install.cmd`) или вручную:
 
-1. системный Node, от которого запущен `setup`, если он 20+;
-2. готовый `runtime/node.exe`;
-3. `runtime/node.tar.gz`, распакованный встроенным `tar.exe`;
-4. Node текущего процесса.
+```powershell
+go build -o dist\gooddy.exe .\cmd\gooddy
+.\dist\gooddy.exe setup
+```
 
-Запасной рантайм создаётся только по явной команде: `gooddy-acp runtime`,
-`gooddy-acp setup --download-runtime` или `install.cmd -Portable`. Версия
-задаётся `GOODDY_NODE_VERSION` (по умолчанию `v24.20.0`), архив после
-распаковки удаляется.
+Для сборки нужен Go 1.27+; установщик скачивает портативный Go в
+`%LOCALAPPDATA%\gooddy-go`, если его нет. Node.js 20+ остаётся только
+зависимостью тестов и legacy-реализации в `src/` и `bin/`, которая сохранена
+для сравнения поведения.
 
-- Проверка: `runtime\node.exe -v` при `PATH=C:\Windows\System32;C:\Windows`
-  возвращает `v24.20.0`.
-- Обновить запасную сборку: `gooddy-acp runtime --force` (или `npm run runtime`,
-  чтобы положить `runtime/node.tar.gz` из текущего Node).
-- Размер: полноценный Node-совместимый рантайм — десятки мегабайт; лаунчер и
-  `src/runtime.js` — килобайты. Меньше нескольких мегабайт можно только со
-  сменой рантайма и переписыванием провайдера.
+- Проверка бинарника: `.\dist\gooddy.exe version`.
+- Проверка окружения: `.\dist\gooddy.exe doctor`.
+- Диагностика разметки: `.\dist\gooddy.exe inspect "вопрос"`.
+- Живые тесты: `$env:GOODDY_LIVE_TEST=1; npm run test:live` и
+  `node test/live-scenarios/run.js`.
 
 ---
 ---
@@ -474,8 +471,8 @@ node -e "const {readModeConfig}=require('./src/mode-tools'); console.log(JSON.st
 запасной путь. Понять, что именно изменилось, помогает команда:
 
 ```powershell
-node bin\gooddy-acp.js inspect
-node bin\gooddy-acp.js inspect "Ответь одним словом: ОК"
+.\dist\gooddy.exe inspect
+.\dist\gooddy.exe inspect "Ответь одним словом: ОК"
 ```
 
 Она задаёт вопрос в AI Mode и печатает JSON: сам ответ, `strategyUsed`, URL и

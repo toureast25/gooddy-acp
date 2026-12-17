@@ -3,7 +3,7 @@
 Все переменные провайдера `gooddy` живут в `providers[].acp.env` файла `config.yaml`.
 Их видно и можно менять в Coddy: **Settings → Providers → gooddy → Environment**.
 
-`gooddy-acp setup` записывает сюда весь список и, если Coddy запущен, сразу
+`gooddy.exe setup` записывает сюда весь список и, если Coddy запущен, сразу
 перезагружает живой конфиг через `PUT /coddy/config`. Поэтому настройки
 применяются без ручного перезапуска.
 
@@ -112,9 +112,9 @@ providers:
   - name: gooddy
     type: acp
     acp:
-      command: "C:/Program Files/nodejs/node.exe"
+      command: "C:/Users/8083/Desktop/gooddy-acp/dist/gooddy.exe"
       args:
-        - "C:/Users/8083/Desktop/gooddy-acp/bin/gooddy-acp.js"
+        - "acp"
       env:
         CODDY_HOME: "C:/Users/8083/.coddy"
         GOODDY_CODDY_URL: "http://127.0.0.1:12345"
@@ -126,5 +126,5 @@ providers:
 Полный список пишется автоматически командой:
 
 ```powershell
-node bin/gooddy-acp.js setup
+.\dist\gooddy.exe setup
 ```

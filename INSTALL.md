@@ -2,38 +2,90 @@
 
 ## Вариант 1: установщик (рекомендуется)
 
-Провайдеру нужен Node.js 20 или новее, и он работает на том Node, который уже
-стоит на машине. `install.cmd` проверяет версию: если Node нет или он старее
-22, установщик скачивает и ставит официальный MSI Node.js, затем запускает
-`gooddy-acp setup`.
+Провайдер — один статический Go-бинарник `dist\gooddy.exe`. Node.js для работы
+не нужен: `install.cmd` собирает бинарник из исходников и запускает его
+`setup`.
 
 ```powershell
 .\install.cmd
 ```
 
+Что делает установщик:
+
+1. Ищет Go в `PATH` или в `%LOCALAPPDATA%\gooddy-go\go\bin\go.exe`.
+2. Если Go нет, скачивает официальный архив `go1.27.4.windows-*.zip` с
+   go.dev, распаковывает его в `%LOCALAPPDATA%\gooddy-go` и использует
+   оттуда.
+3. Собирает `dist\gooddy.exe` командой
+   `go build -o dist\gooddy.exe .\cmd\gooddy`.
+4. Запускает `dist\gooddy.exe setup` — прописывает провайдера и модель в
+   `~/.coddy/config.yaml`. Остальные аргументы установщика передаются
+   `setup` (например, `.\install.cmd -config=C:\path\config.yaml`).
+
 Параметры:
 
-- `.\install.cmd -Portable` — не устанавливать Node, скачать запасной
-  `runtime\node.exe` (без MSI и без системного Node).
-- `.\install.cmd -NodeMsi C:\path\node-v24.20.0-x64.msi` — поставить Node из
-  локального MSI (без скачивания).
-- `.\install.cmd -NodeVersion v24.20.0` — другая версия Node для скачивания.
+- `-GoVersion 1.27.4` — версия Go для скачивания.
+- `-GoZip C:\path\go.zip` — использовать локальный архив Go.
+- `-GoExe C:\Go\bin\go.exe` — конкретный `go.exe`.
+- `-Force` — пересобрать и не использовать старый `dist\gooddy.exe`.
 
-## Вариант 2: без Node на машине
+## Вариант 2: вручную
 
-Если ставить Node не хочется, `bin\ensure-runtime.cmd` (или
-`gooddy-acp runtime`) один раз скачивает официальный архив с nodejs.org,
-распаковывает его встроенным `tar.exe` в `runtime\node.exe` и запускает агент.
-Архив после распаковки удаляется, остаётся только `node.exe` (~89 МБ, в git не
-хранится). Это запасной путь: когда на машине есть Node 20+, `setup` пишет в
-`acp.command` путь к нему и `runtime/node.exe` не нужен вовсе.
+Если Go 1.27+ уже установлен:
 
+```powershell
+go build -o dist\gooddy.exe .\cmd\gooddy
+.\dist\gooddy.exe setup
+```
 
+`setup` пишет в `providers[].acp.command` путь к собранному бинарнику и
+`args: ["acp"]`, создаёт `~/.coddy/gooddy/modes.json` и
+`~/.coddy/gooddy/prompts.json`, если их ещё нет. Coddy перечитывает
+`config.yaml` сам; если провайдер не появился, перезапустите Coddy.
 
-Совместимый с Node рантайм содержит V8 и реализацию Node API; даже сжатый
-`node.exe` занимает десятки мегабайт. Установленный `node.exe` — около 89 МБ,
-gzip — около 33 МБ. Сборок Node «в 5 МБ» не существует: QuickJS весит около
-1 МБ, но не даёт нужных модулей (`fs`, `child_process`, `http`, `WebSocket`,
-`crypto`), а Bun/Deno ещё больше Node. Поэтому при недостижимом лимите 5 МБ
-установщик ставит штатный Node.js на компьютер, а портативный runtime остаётся
-офлайн-запасным вариантом.
+## Проверка
+
+```powershell
+.\dist\gooddy.exe version
+.\dist\gooddy.exe doctor
+```
+
+`doctor` проверяет бинарник, Chrome, профиль и DevTools-порт. Для живой
+проверки:
+
+```powershell
+.\dist\gooddy.exe inspect "Ответь ровно одним словом: OK"
+```
+
+Команда откроет Chrome (или использует уже запущенный на DevTools-порту) и
+покажет, как размечается ответ. Для диагностики разметки можно сохранить
+фикстуру: `.\dist\gooddy.exe inspect --save`.
+
+## Размер
+
+`dist\gooddy.exe` — около 5,5 МБ; внешний рантайм не требуется, потому что
+Go-бинарник статический. Node.js остаётся только зависимостью тестов и
+legacy-реализации в `src/` и `bin/`.
+
+## Тесты
+
+```powershell
+npm test
+go test ./...
+$env:GOODDY_LIVE_TEST=1; npm run test:live
+node test/live-scenarios/run.js
+```
+
+- `npm test` — контрактные тесты на заглушках (Node-путь и совместимость
+  промптов).
+- `go test ./...` — Go-тесты, включая разбор реальной фикстуры разметки.
+- `test:live` и `test/live-scenarios` — настоящие запросы к Google AI Mode.
+  Они открывают Chrome и расходуют лимит аккаунта, поэтому запускаются только
+  явно.
+
+## Если Google отвечает «Не удается дать ответ»
+
+Это отказ Google на конкретный запрос, а не сбой провайдера. Формулируйте
+вопрос целиком: предмет, контекст и желаемый формат. Если Google сообщает
+«Вы достигли лимита на использование режима ИИ», подождите указанное время и
+повторите живой тест — код и установка при этом не меняются.
