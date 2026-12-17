@@ -85,6 +85,31 @@ function inlineToolResults(results, round, budget, prompts) {
     return text.length <= budget ? text : '';
 }
 
+// inlineResults repeats the tool results in a short form for the follow-up
+// prompt. Keeping them in the prompt itself means the round does not depend on
+// the attachment surviving Google's upload step.
+function inlineResults(results) {
+    return (results || []).map((result) => {
+        let text = String(result.output || '');
+        if (!result.ok && !/^Error:/i.test(text)) text = 'Error: ' + text;
+        text = text.replace(/\s+/g, ' ').trim();
+        const chars = Array.from(text);
+        if (chars.length > 600) text = chars.slice(0, 600).join('') + '…';
+        return '- ' + result.call.id + ': ' + text;
+    }).join('\n');
+}
+
+// Prompts saved by an older setup have no {results} placeholder, so the
+// rendered text is followed by the results instead of silently losing them.
+function followUpPrompt(prompts, question, results) {
+    const template = String(prompts.toolResults);
+    const resultsText = inlineResults(results);
+    let rendered = renderPrompt(template, { question, results: resultsText });
+    if (!template.includes('{question}')) rendered = 'Исходная задача пользователя:\n' + question + '\n\n' + rendered;
+    if (!template.includes('{results}')) rendered += '\n\n' + resultsText;
+    return rendered;
+}
+
 function isAttachUnavailable(error) {
     return /exposes no Add files button|Attach the file manually/i.test(String(error?.message || ''));
 }
@@ -523,7 +548,7 @@ function createAgent({ config, browser, mcpFactory = (cfg, log) => new McpManage
                 if (round > 0) roundAttachments.push(buildToolResultsAttachment(pendingResults, round, prompts));
                 const turnPrompt = round === 0
                     ? text
-                    : prompts.toolResults;
+                    : followUpPrompt(prompts, text, pendingResults);
                 debugDump('prompt', {
                     round,
                     attachments: roundAttachments.map((item) => item.name),

@@ -133,11 +133,29 @@ test('executes an approved MCP call and feeds the result back to AI Mode', async
     assert.equal(h.permissions[0].toolCall.title, 'mcp__demo__echo');
     assert.deepEqual(h.toolCalls, [{ id: 'mcp__demo__echo', args: { text: 'hi' }, signal: h.toolCalls[0].signal }]);
     assert.equal(h.prompts[0].text, 'Вызови echo');
-    assert.match(h.prompts[1].text, /gooddy-tool-results/);
+    assert.match(h.prompts[1].text, /Вызови echo/);
+    assert.match(h.prompts[1].text, /echo: hi/);
+    assert.doesNotMatch(h.prompts[1].text, /\{question\}|\{results\}/);
     assert.match(attachmentJson(h.prompts[0], 'gooddy-tools.json').tools[0].tool, /^mcp__demo__echo$/);
     assert.equal(attachmentJson(h.prompts[1], 'gooddy-tool-results-1.json').results[0].result, 'echo: hi');
     assert.equal(visibleText(h.notifications), 'Готово.');
     assert.ok(h.notifications.some((item) => item.params.update.sessionUpdate === 'tool_call_update' && item.params.update.status === 'completed'));
+});
+
+test('a saved prompt without placeholders still receives the tool results', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gooddy-old-prompt-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'prompts.json');
+    fs.writeFileSync(file, JSON.stringify({ prompts: { toolResults: 'OLD RESULTS PROMPT' } }));
+
+    const call = '```gooddy-tools\n{"tool":"mcp__demo__echo","arguments":{"text":"hi"}}\n```';
+    const h = harness({ config: { promptsConfigPath: file }, responses: [call, 'Готово.'] });
+    const sessionId = await newSession(h.agent);
+    await h.agent.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Вызови echo' }] });
+
+    assert.match(h.prompts[1].text, /OLD RESULTS PROMPT/);
+    assert.match(h.prompts[1].text, /Вызови echo/);
+    assert.match(h.prompts[1].text, /echo: hi/);
 });
 
 test('per-mode MCP allowlist hides MCP tools that are not named', async (t) => {
@@ -193,7 +211,8 @@ test('advertises and executes only dynamically discovered Coddy operations', asy
     assert.equal(h.toolCalls.length, 1);
     assert.equal(h.toolCalls[0].id, 'post /coddy/scheduler/jobs');
     assert.equal(h.prompts[0].text, 'Исправь код');
-    assert.match(h.prompts[1].text, /gooddy-tool-results/);
+    assert.match(h.prompts[1].text, /Исправь код/);
+    assert.match(h.prompts[1].text, /Coddy task completed/);
     assert.equal(attachmentJson(h.prompts[0], 'gooddy-tools.json').tools.find((item) => item.tool === nativeTools[0].id).description, 'Discovered from the live API');
     assert.equal(attachmentJson(h.prompts[1], 'gooddy-tool-results-1.json').results[0].result, 'Coddy task completed');
 });
@@ -228,7 +247,8 @@ test('malformed tool JSON is returned to AI Mode for repair', async () => {
     const sessionId = await newSession(h.agent);
     const result = await h.agent.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Вызови echo' }] });
     assert.equal(result.stopReason, 'end_turn');
-    assert.match(h.prompts[1].text, /gooddy-tool-results/);
+    assert.match(h.prompts[1].text, /Вызови echo/);
+    assert.match(h.prompts[1].text, /invalid tool protocol/);
     assert.match(attachmentJson(h.prompts[1], 'gooddy-tool-results-1.json').results[0].result, /invalid tool protocol/);
     assert.ok(findAttachment(h.prompts[0], 'gooddy-tools.json'));
     assert.equal(h.toolCalls.length, 1);

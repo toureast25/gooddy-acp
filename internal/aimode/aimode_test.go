@@ -1,6 +1,7 @@
 package aimode
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +16,27 @@ func TestAnswerPrefersStructuredBlock(t *testing.T) {
 	}
 	if got := browser.strategyOf(snapshot); got != "primary" {
 		t.Fatalf("strategy = %q", got)
+	}
+}
+
+// The inline [data-subtree="aimfl"] spans hold only the first fragment of a
+// multi-paragraph answer. The serialized block is the real answer and must win
+// over the fragment even when both are present.
+func TestAnswerPrefersSerializedMarkdownOverInlineFragment(t *testing.T) {
+	browser := &Browser{config: DefaultConfig()}
+	snapshot := Snapshot{
+		Answer:   "Сейчас во",
+		Markdown: "### Ответ в режиме ИИ\n\nСейчас во Владивостоке около 0 °C.\n\n- Ветер 3 м/с\n\nИИ может ошибаться. Проверяйте его ответы.",
+	}
+	got := browser.answerOf(snapshot)
+	if !strings.Contains(got, "Владивостоке около 0 °C") || !strings.Contains(got, "Ветер 3 м/с") {
+		t.Fatalf("answer = %q", got)
+	}
+	if strings.Contains(got, "ИИ может ошибаться") {
+		t.Fatalf("the footer leaked into the answer: %q", got)
+	}
+	if headings := countAnswerHeadings(snapshot.Markdown, browser.config.Selectors.HeadingPattern); headings != 1 {
+		t.Fatalf("headings = %d", headings)
 	}
 }
 
