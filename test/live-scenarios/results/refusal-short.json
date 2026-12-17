@@ -1,20 +1,19 @@
 {
   "name": "refusal-short",
   "prompt": "про что он?",
-  "startedAt": "2026-12-04T02:50:36.357Z",
+  "startedAt": "2026-12-04T06:56:03.706Z",
   "chunks": [
-    "Не удается дать ответ на этот поисковый запрос. Поп�",
-    "�обуйте спросить что-нибудь другое.",
-    "\n\nGoogle AI Mode начал отвечать и прервал ответ, отказавшись продолжать этот вопрос.\n\nОтвет Google: «не удается дать ответ»\n\nЧто помогает: задать вопрос целиком, с предметом разговора и форматом ответа (контекст → роль и цель → ограничения → формат). Например, вместо «про что он?» — «О чём этот файл инструкции? Перечисли три главных пункта списком».\nАвтоматический контекст к каждому вопросу включается GOODDY_ASK_CONTEXT=1 (по умолчанию включён).",
-    "\n\n[Открыть диалог в Google AI Mode](https://www.google.com/search?newwindow=1&sca_esv=f4d741dad6024c23&aep=11&prmd=ivns&sxsrf=AKL5yDhkESuZLTMaeFU8saac9z3o_6CpeQ:1796352637562&source=lnms&sa=X&ved=2ahUKEwiVnOmG37iYAxWTKBAIHVwCCVoQ0pQJegQICRAF&q=%D0%BF%D1%80%D0%BE%20%D1%87%D1%82%D0%BE%20%D0%BE%D0%BD%3F)"
+    "Вы достигли лимита на использование режима И",
+    "И\n\nВы сможете продолжить в 17:10 GMT+10:00.",
+    "\n\n[Открыть диалог в Google AI Mode](https://www.google.com/search?newwindow=1&sca_esv=9358abfbfb242c3a&aep=11&prmd=ivns&sxsrf=AKL5yDjvPY-hcdIRQ1ekvF949DeqeubCqA:1796367364079&source=lnms&sa=X&ved=2ahUKEwilvfz0lbmYAxVsJhAIHW-0JEgQ0pQJegQICRAF&q=%D0%BF%D1%80%D0%BE%20%D1%87%D1%82%D0%BE%20%D0%BE%D0%BD%3F)"
   ],
   "toolCalls": [],
   "notes": [],
   "stopReason": "end_turn",
   "error": "",
   "stderr": "",
-  "elapsedMs": 6890,
-  "answer": "Не удается дать ответ на этот поисковый запрос. Поп��обуйте спросить что-нибудь другое.\n\nGoogle AI Mode начал отвечать и прервал ответ, отказавшись продолжать этот вопрос.\n\nОтвет Google: «не удается дать ответ»\n\nЧто помогает: задать вопрос целиком, с предметом разговора и форматом ответа (контекст → роль и цель → ограничения → формат). Например, вместо «про что он?» — «О чём этот файл инструкции? Перечисли три главных пункта списком».\nАвтоматический контекст к каждому вопросу включается GOODDY_ASK_CONTEXT=1 (по умолчанию включён).\n\n[Открыть диалог в Google AI Mode](https://www.google.com/search?newwindow=1&sca_esv=f4d741dad6024c23&aep=11&prmd=ivns&sxsrf=AKL5yDhkESuZLTMaeFU8saac9z3o_6CpeQ:1796352637562&source=lnms&sa=X&ved=2ahUKEwiVnOmG37iYAxWTKBAIHVwCCVoQ0pQJegQICRAF&q=%D0%BF%D1%80%D0%BE%20%D1%87%D1%82%D0%BE%20%D0%BE%D0%BD%3F)",
+  "elapsedMs": 5781,
+  "answer": "Вы достигли лимита на использование режима ИИ\n\nВы сможете продолжить в 17:10 GMT+10:00.\n\n[Открыть диалог в Google AI Mode](https://www.google.com/search?newwindow=1&sca_esv=9358abfbfb242c3a&aep=11&prmd=ivns&sxsrf=AKL5yDjvPY-hcdIRQ1ekvF949DeqeubCqA:1796367364079&source=lnms&sa=X&ved=2ahUKEwilvfz0lbmYAxVsJhAIHW-0JEgQ0pQJegQICRAF&q=%D0%BF%D1%80%D0%BE%20%D1%87%D1%82%D0%BE%20%D0%BE%D0%BD%3F)",
   "checks": [],
   "passed": true
 }

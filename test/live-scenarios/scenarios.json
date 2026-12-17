@@ -1,19 +1,19 @@
 [
   {
     "name": "tool-read",
-    "prompt": "Прочитай файл test/fixtures/google-aimode.html и перечисли значения атрибута data-subtree, которые в нём встречаются.",
+    "prompt": "Прочитай файл test/fixtures/google-aimode.html инструментом read и перечисли значения атрибута data-subtree, которые в нём встречаются.",
     "expect": ["aimc", "aimfl"],
     "expectCalls": ["read"]
   },
   {
     "name": "tool-grep",
     "prompt": "Найди в проекте, в каком файле определена функция resolveNode, и назови путь к файлу.",
-    "expect": ["internal/runtime"],
+    "expect": ["src/runtime.js"],
     "expectCalls": ["grep"]
   },
   {
     "name": "tool-shell",
-    "prompt": "Выполни команду git log --oneline -1 в папке проекта и приведи её вывод дословно.",
+    "prompt": "Покажи последний коммит проекта командой git log --oneline -1 и приведи её вывод дословно.",
     "expect": ["Go-порт"],
     "expectCalls": ["run_command"]
   },

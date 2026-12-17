@@ -44,14 +44,38 @@ function runScenario(scenario) {
         let buffer = '';
         const pending = new Map();
 
+        let finished = false;
         const finish = (extra = {}) => {
+            if (finished) return;
+            finished = true;
             Object.assign(record, extra);
             record.elapsedMs = Date.now() - started;
-            record.answer = record.chunks.join('').trim();
+            // The prompt response arrives before the last streamed chunks have
+            // been read from stdout. Killing the child right away truncates the
+            // answer, so let stdin close and the process drain first.
+            const done = () => {
+                record.answer = record.chunks.join('').trim();
+                resolve(record);
+            };
+            const timer = setTimeout(() => {
+                try {
+                    child.kill();
+                } catch {}
+                done();
+            }, 1000);
+            child.once('close', () => {
+                clearTimeout(timer);
+                done();
+            });
             try {
-                child.kill();
-            } catch {}
-            resolve(record);
+                child.stdin.end();
+            } catch {
+                try {
+                    child.kill();
+                } catch {}
+                clearTimeout(timer);
+                done();
+            }
         };
 
         child.stderr.on('data', (chunk) => {
@@ -69,6 +93,35 @@ function runScenario(scenario) {
                 try {
                     message = JSON.parse(line);
                 } catch {
+                    continue;
+                }
+                // A server-to-client request can reuse the numeric id of the
+                // client's pending session/prompt. Handle methods first: a
+                // JSON-RPC response never has a method, so this cannot swallow
+                // a real response.
+                if (message.id != null && message.method) {
+                    if (message.method === 'session/request_permission') {
+                        record.notes.push('permission: allow');
+                        child.stdin.write(JSON.stringify({
+                            jsonrpc: '2.0',
+                            id: message.id,
+                            result: { outcome: { outcome: 'selected', optionId: 'allow' } },
+                        }) + '\n');
+                    } else if (message.method === 'session/request_question') {
+                        record.notes.push('question: declined');
+                        child.stdin.write(JSON.stringify({
+                            jsonrpc: '2.0',
+                            id: message.id,
+                            result: { outcome: { outcome: 'declined' } },
+                        }) + '\n');
+                    } else {
+                        record.notes.push('unsupported: ' + message.method);
+                        child.stdin.write(JSON.stringify({
+                            jsonrpc: '2.0',
+                            id: message.id,
+                            error: { code: -32601, message: 'unsupported: ' + message.method },
+                        }) + '\n');
+                    }
                     continue;
                 }
                 if (message.id != null && pending.has(message.id)) {
