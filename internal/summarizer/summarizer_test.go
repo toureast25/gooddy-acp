@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -54,12 +55,26 @@ func (f *fakeFactory) New(ctx context.Context) (agent.Driver, error) {
 
 func startEndpoint(t *testing.T, driver *fakeDriver, maxPromptChars int) (*Summarizer, string) {
 	t.Helper()
-	server := NewServer(New(Config{Port: 0, MaxPromptChars: maxPromptChars, Timeout: 5 * time.Second}, &fakeFactory{driver: driver}))
+	port := freePort(t)
+	server := NewServer(New(Config{Port: port, MaxPromptChars: maxPromptChars, Timeout: 5 * time.Second}, &fakeFactory{driver: driver}))
 	if err := server.Start(); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	t.Cleanup(func() { _ = server.Close() })
 	return server.summarizer, fmt.Sprintf("http://127.0.0.1:%d", server.Port())
+}
+
+// freePort keeps the test endpoint off the port the real summarizer listens on:
+// a running provider would otherwise collide with the test.
+func freePort(t *testing.T) int {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("free port: %v", err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	listener.Close()
+	return port
 }
 
 func post(t *testing.T, url string, token string, body string) (*http.Response, string) {
@@ -246,18 +261,21 @@ func TestLongRequestTravelsAsAnAttachment(t *testing.T) {
 	}
 }
 
-// A browser that cannot answer turns into a 502 with the reason, never into an
-// empty summary: Coddy would otherwise write an empty summary into the session.
-func TestBrowserFailureIsReportedAsABadGateway(t *testing.T) {
+// A browser that cannot answer must not fail the compaction: Coddy cancels the
+// whole thing after fifteen seconds, so the endpoint answers with the local
+// digest of the transcript instead of an error.
+func TestBrowserFailureFallsBackToTheLocalDigest(t *testing.T) {
 	driver := &fakeDriver{promptErr: fmt.Errorf("Google is not signed in")}
 	_, base := startEndpoint(t, driver, 8192)
 
-	response, body := post(t, base+"/v1/chat/completions", DefaultToken, completionBody(false, false, "привет"))
-	if response.StatusCode != 502 {
+	response, body := post(t, base+"/v1/chat/completions", DefaultToken, completionBody(false, false, "Goal: ship the build\nОсталось: прогнать тесты"))
+	if response.StatusCode != 200 {
 		t.Fatalf("status %d: %s", response.StatusCode, body)
 	}
-	if !strings.Contains(body, "Google is not signed in") {
-		t.Fatalf("body = %s", body)
+	for _, want := range []string{"Сжатая переписка", "Осталось: прогнать тесты"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("digest is missing %q: %s", want, body)
+		}
 	}
 }
 

@@ -79,7 +79,7 @@ func (s *Server) serve(conn net.Conn) {
 		writeError(conn, 400, "bad request: "+err.Error())
 		return
 	}
-	s.summarizer.config.Log(fmt.Sprintf("summarizer: %s %s", request.Method, request.Path))
+	s.summarizer.logf("request %s %s body=%d", request.Method, request.Path, len(request.Body))
 	s.route(conn, request)
 }
 

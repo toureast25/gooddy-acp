@@ -41,6 +41,10 @@ const (
 	defaultSummarizerPort = 47654
 	// summarizerContextWindow matches summarizer.ContextWindow.
 	summarizerContextWindow = 128000
+	// summarizerTimeoutMs bounds one blocking completion Coddy sends to the
+	// summarizer. A summary of a long transcript takes Google AI Mode up to
+	// half a minute, so the default timeout is too short.
+	summarizerTimeoutMs = 600000
 )
 
 // Apply rewrites the gooddy provider block and the model entry, keeping every
@@ -235,7 +239,12 @@ func renderSummarizerProvider(port int) string {
 	return "  - name: " + summarizerProvider + "\n" +
 		"    type: openai\n" +
 		"    api_base: " + fmt.Sprintf("http://127.0.0.1:%d/v1", port) + "\n" +
-		"    api_key: " + summarizerProvider
+		"    api_key: " + summarizerProvider + "\n" +
+		// A summary of a long transcript takes Google AI Mode half a minute, and
+		// Coddy cancels a blocking completion at this timeout: the default of
+		// about fifteen seconds is what turns a working summary into
+		// "openai complete: context canceled".
+		"    timeout_ms: " + fmt.Sprint(summarizerTimeoutMs)
 }
 
 func renderSummarizerModel() string {

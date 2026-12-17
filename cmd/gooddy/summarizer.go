@@ -23,6 +23,7 @@ import (
 // is not an error: that process answers Coddy, so this one only records it.
 func startSummarizer(factory agent.DriverFactory) (*summarizer.Server, *summarizer.Summarizer) {
 	config := summarizer.DefaultConfig()
+	config.Home = chrome.Home()
 	instance := summarizer.New(config, factory)
 	endpoint := summarizer.NewServer(instance)
 	home := chrome.Home()
@@ -76,6 +77,7 @@ func runSummarizer(args []string) {
 		config.Port = port
 	}
 	config.Log = func(message string) { fmt.Fprintln(os.Stderr, message) }
+	config.Home = chrome.Home()
 	factory := agent.NewLiveFactory(chrome.Port(), aimode.DefaultConfig())
 	instance := summarizer.New(config, factory)
 	endpoint := summarizer.NewServer(instance)

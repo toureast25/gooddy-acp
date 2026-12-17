@@ -39,12 +39,31 @@ const (
 	ContextWindow = 128000
 	// defaultTimeout bounds one summarization: a long transcript takes a while.
 	defaultTimeout = 5 * time.Minute
+	// defaultGoogleBudget leaves room for two summaries inside the fifteen
+	// seconds Coddy waits for the whole compaction.
+	defaultGoogleBudget = 7 * time.Second
+	// largeDocumentChars is where Google stops having a chance to answer inside
+	// the budget: it reads such a transcript longer than the whole wait.
+	largeDocumentChars = 30000
 	// requestFileName is the attachment a request too long for the AI Mode input
 	// field travels in.
 	requestFileName = "coddy-request.md"
 	// pointerPrompt stands in for that request in the input field.
 	pointerPrompt = "Запрос целиком — в приложении " + requestFileName + ". " +
 		"Прочитай его полностью и ответь на него. Если файл недоступен, скажи об этом прямо."
+	// directive is how the summary is asked for. It must read as a plain request
+	// from a person: a prompt that looks like an instruction to the model
+	// ("ты суммаризатор, выполни инструкцию") makes Google AI Mode answer
+	// «не удаётся дать ответ» instead of a summary.
+	// The length cap is not cosmetic: Coddy cancels a summarizer call after
+	// about fifteen seconds, and Google spends most of that time writing the
+	// answer, so a long summary never arrives in time while a short one does.
+	directive = "Сделай сжатое резюме переписки ниже, чтобы работу над задачей можно было продолжить в новом контексте.\n" +
+		"Сохрани в резюме цель и ограничения, принятые решения, важные факты и договорённости, пути к файлам, команды и результаты, а также то, что ещё осталось сделать.\n" +
+		"Резюме должно быть кратким: не больше 300 слов. Ответь только текстом резюме."
+	// attempts is how many times a refusal or an empty answer is retried in a
+	// fresh page: Google AI Mode declines such a request now and then.
+	attempts = 3
 )
 
 // Config holds the endpoint settings.
@@ -52,9 +71,15 @@ type Config struct {
 	Port    int
 	Token   string
 	Timeout time.Duration
+	// GoogleBudget bounds how long the endpoint waits for Google AI Mode before
+	// it answers with the local digest.
+	GoogleBudget time.Duration
 	// MaxPromptChars is the AI Mode input limit: a longer request travels as a
 	// file instead of the prompt text.
 	MaxPromptChars int
+	// Home is the Coddy home the request log is written under. An empty home
+	// keeps the log off.
+	Home string
 	Log            func(string)
 }
 
@@ -76,6 +101,9 @@ func DefaultConfig() Config {
 	if value, err := strconv.Atoi(strings.TrimSpace(os.Getenv("GOODDY_SUMMARIZER_TIMEOUT_MS"))); err == nil && value > 0 {
 		config.Timeout = time.Duration(value) * time.Millisecond
 	}
+	if value, err := strconv.Atoi(strings.TrimSpace(os.Getenv("GOODDY_SUMMARIZER_GOOGLE_BUDGET_MS"))); err == nil && value > 0 {
+		config.GoogleBudget = time.Duration(value) * time.Millisecond
+	}
 	if value, err := strconv.Atoi(strings.TrimSpace(os.Getenv("GOODDY_GOOGLE_PROMPT_MAX_CHARS"))); err == nil && value > 0 {
 		config.MaxPromptChars = value
 	}
@@ -90,6 +118,9 @@ type Summarizer struct {
 
 	// request serializes summaries: one AI Mode tab answers one question.
 	request sync.Mutex
+
+	// logMu keeps the lines of one request together in the log file.
+	logMu sync.Mutex
 
 	driverMu sync.Mutex
 	driver   agent.Driver
@@ -137,7 +168,14 @@ func Document(messages []Message) string {
 		if role == "" {
 			role = "user"
 		}
-		parts = append(parts, "## "+role+"\n\n"+content)
+		title := "## " + role
+		if role == "system" {
+			// Coddy's compaction rules are material for the reader of the
+			// document, not an instruction addressed to Google: as a system
+			// prompt they would be read as one and refused.
+			title = "## Правила сжатия от Coddy"
+		}
+		parts = append(parts, title+"\n\n"+content)
 	}
 	return strings.Join(parts, "\n\n")
 }
@@ -151,6 +189,62 @@ func (s *Summarizer) Summarize(ctx context.Context, messages []Message) (string,
 	s.request.Lock()
 	defer s.request.Unlock()
 
+	prompt := directive
+	var attachments []aimode.Attachment
+	if s.config.MaxPromptChars > 0 && len([]rune(directive+document)) > s.config.MaxPromptChars {
+		prompt = directive + "\n\n" + pointerPrompt
+		attachments = []aimode.Attachment{{Name: requestFileName, Data: []byte(document)}}
+	} else {
+		prompt = directive + "\n\n" + document
+	}
+	runCtx, cancel := context.WithTimeout(ctx, s.config.Timeout)
+	defer cancel()
+	// Coddy cancels the whole compaction after about fifteen seconds and may ask
+	// for two summaries in a row, so Google gets a short budget: a slow answer
+	// turns into the local digest instead of a timeout in Coddy.
+	budget := s.googleBudget(len([]rune(document)))
+	deadline := time.Now().Add(budget)
+
+	var lastErr error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		remaining := time.Until(deadline)
+		if remaining < 2*time.Second {
+			break
+		}
+		attemptCtx, attemptCancel := context.WithTimeout(runCtx, remaining)
+		answer, err := s.attempt(attemptCtx, prompt, attachments)
+		attemptCancel()
+		if err == nil {
+			return answer, nil
+		}
+		lastErr = err
+		if runCtx.Err() != nil {
+			break
+		}
+		s.logf("summarizer attempt %d of %d failed: %v", attempt, attempts, err)
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no time left for a Google summary")
+	}
+	s.logf("summarizer falls back to the local digest: %v", lastErr)
+	return Digest(messages), nil
+}
+
+// googleBudget is how long one request may spend waiting for Google AI Mode. A
+// large transcript gets less: Coddy waits about fifteen seconds for the whole
+// compaction, which may be two summaries in a row.
+func (s *Summarizer) googleBudget(documentChars int) time.Duration {
+	if s.config.GoogleBudget > 0 {
+		return s.config.GoogleBudget
+	}
+	if documentChars > largeDocumentChars {
+		return 4 * time.Second
+	}
+	return 5 * time.Second
+}
+
+// attempt asks Google once in a fresh page and cleans up its answer.
+func (s *Summarizer) attempt(ctx context.Context, prompt string, attachments []aimode.Attachment) (string, error) {
 	driver, err := s.browser(ctx)
 	if err != nil {
 		return "", err
@@ -163,26 +257,18 @@ func (s *Summarizer) Summarize(ctx context.Context, messages []Message) (string,
 			return "", fmt.Errorf("open a fresh AI Mode page: %w", err)
 		}
 	}
-	prompt := document
-	var attachments []aimode.Attachment
-	if s.config.MaxPromptChars > 0 && len([]rune(document)) > s.config.MaxPromptChars {
-		prompt = pointerPrompt
-		attachments = []aimode.Attachment{{Name: requestFileName, Data: []byte(document)}}
-	}
-	runCtx, cancel := context.WithTimeout(ctx, s.config.Timeout)
-	defer cancel()
-	result, err := driver.Prompt(runCtx, prompt, attachments, nil)
+	result, err := driver.Prompt(ctx, prompt, attachments, nil)
 	if err != nil {
 		s.dropDriver()
 		return "", err
+	}
+	if phrase, refused := extract.Refusal(result.Answer, extract.DefaultSelectors()); refused {
+		return "", fmt.Errorf("Google declined the summarization: %s", phrase)
 	}
 	filter := &tools.ToolBlockFilter{}
 	answer := strings.TrimSpace(filter.Push(result.Answer) + filter.Finish())
 	if answer == "" {
 		return "", fmt.Errorf("Google AI Mode returned an empty summary")
-	}
-	if phrase, refused := extract.Refusal(result.Answer, extract.DefaultSelectors()); refused {
-		return "", fmt.Errorf("Google declined the summarization: %s", phrase)
 	}
 	return answer, nil
 }
@@ -235,6 +321,36 @@ func (s *Summarizer) Close() error {
 
 // Port is the port the endpoint listens on.
 func (s *Summarizer) Port() int { return s.config.Port }
+
+// logf reports one line both to the configured logger and to the log file.
+// Coddy's compaction runs outside any terminal, so the file is the only place
+// where a failed summary can be read afterwards.
+func (s *Summarizer) logf(format string, args ...any) {
+	line := fmt.Sprintf(format, args...)
+	if s.config.Log != nil {
+		s.config.Log(line)
+	}
+	if strings.TrimSpace(s.config.Home) == "" {
+		return
+	}
+	path := LogFile(s.config.Home)
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer file.Close()
+	_, _ = fmt.Fprintf(file, "%s %s\n", time.Now().UTC().Format(time.RFC3339), line)
+}
+
+// LogFile is where the endpoint appends its request log.
+func LogFile(home string) string {
+	return filepath.Join(filepath.Dir(StatePath(home)), "summarizer.log")
+}
 
 // State is the small file doctor and the person read to see whether the
 // endpoint is up.

@@ -164,17 +164,22 @@ func estimateTokens(text string) int {
 func (s *Server) handleCompletion(conn net.Conn, request httpRequest) {
 	completion, err := parseCompletion(request.Body)
 	if err != nil {
+		s.summarizer.logf("chat/completions refused: %v", err)
 		writeError(conn, 400, err.Error())
 		return
 	}
+	s.summarizer.logf("chat/completions messages=%d chars=%d model=%q stream=%t",
+		len(completion.Messages), len(Document(completion.Messages)), completion.Model, completion.Stream)
+	started := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), s.summarizer.config.Timeout+10*time.Second)
 	defer cancel()
 	summary, err := s.summarizer.Summarize(ctx, completion.Messages)
 	if err != nil {
-		s.summarizer.config.Log("summarizer: " + err.Error())
+		s.summarizer.logf("chat/completions failed after %s: %v", time.Since(started).Round(time.Millisecond), err)
 		writeError(conn, 502, err.Error())
 		return
 	}
+	s.summarizer.logf("chat/completions answered chars=%d in %s", len(summary), time.Since(started).Round(time.Millisecond))
 	if completion.Stream {
 		s.streamCompletion(conn, completion, summary)
 		return

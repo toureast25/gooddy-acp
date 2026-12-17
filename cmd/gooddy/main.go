@@ -486,20 +486,11 @@ func runSetup(args []string) {
 	}
 	options.SummarizerPort = summarizer.DefaultConfig().Port
 	dryRun := false
-	autostart := true
 	configPath := ""
 	for _, argument := range args {
 		switch {
 		case argument == "--dry-run":
 			dryRun = true
-		case argument == "--no-autostart":
-			autostart = false
-		case argument == "--remove-autostart":
-			if err := removeSummarizerAutostart(); err != nil {
-				fail(err)
-			}
-			fmt.Println("autostart: removed")
-			return
 		case strings.HasPrefix(argument, "--config="):
 			configPath = strings.TrimPrefix(argument, "--config=")
 		default:
@@ -529,46 +520,22 @@ func runSetup(args []string) {
 	fmt.Printf("config:   %s\n", configPath)
 	fmt.Printf("changed:  provider=%t model=%t compaction=%t\n", result.ProviderSet, result.ModelSet, result.CompactionSet)
 	fmt.Printf("compact:  %s (кнопка «Сжать сейчас» идёт в gooddy summarizer на 127.0.0.1)\n", result.CompactionModel)
-	if autostart {
-		reportSummarizerAutostart(options.SummarizerPort)
-	}
+	reportSummarizer(options.SummarizerPort)
 	fmt.Println("Coddy reloads config.yaml on its own; restart it if the provider does not appear.")
 }
 
-// reportSummarizerAutostart makes the endpoint survive a Coddy restart: the
-// button "Сжать сейчас" calls it when no agent process is alive.
-func reportSummarizerAutostart(port int) {
-	executable, err := os.Executable()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "gooddy: autostart skipped:", err)
-		return
-	}
-	if command, err := installSummarizerAutostart(executable); err != nil {
-		fmt.Fprintln(os.Stderr, "gooddy: autostart skipped:", err)
-		fmt.Println("summarizer: запустите `gooddy summarizer` в фоне, иначе кнопка ответит «Не удалось сжать контекст»")
-		return
-	} else {
-		fmt.Printf("autostart: %s\n", command)
-	}
+// reportSummarizer says whether the endpoint answers right now and how to
+// start it. No autostart entry is written: an autorun key or a script launcher
+// is what endpoint protection blocks, and the endpoint only has to live while a
+// chat is open anyway.
+func reportSummarizer(port int) {
 	if healthy, _ := summarizer.Probe(port, 2*time.Second); healthy {
 		fmt.Printf("summarizer: уже отвечает на 127.0.0.1:%d\n", port)
 		return
 	}
-	if err := startSummarizerDetached(executable); err != nil {
-		fmt.Fprintln(os.Stderr, "gooddy: summarizer did not start:", err)
-		fmt.Println("summarizer: запустите `gooddy summarizer` вручную")
-		return
-	}
-	for attempt := 0; attempt < 20; attempt++ {
-		time.Sleep(150 * time.Millisecond)
-		if healthy, _ := summarizer.Probe(port, time.Second); healthy {
-			fmt.Printf("summarizer: запущен на 127.0.0.1:%d\n", port)
-			return
-		}
-	}
-	fmt.Println("summarizer: процесс запущен, но порт ещё не отвечает; check gooddy doctor")
+	fmt.Printf("summarizer: сейчас не запущен. Он поднимается вместе с процессом агента (первое сообщение в чате) или командой `gooddy summarizer` в отдельном окне\n")
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: gooddy [acp] | version | chrome | extract <file.html> | cdp [port] | ask [--port=N] [--url=URL] [--timeout=2m] [--poll=500ms] <prompt> | inspect [--save[=path]] [--question=...] | setup [--dry-run] [--no-autostart] [--remove-autostart] [--config=path] | summarizer [--port=N] | doctor | recover [--key=...] | runtime")
+	fmt.Fprintln(os.Stderr, "usage: gooddy [acp] | version | chrome | extract <file.html> | cdp [port] | ask [--port=N] [--url=URL] [--timeout=2m] [--poll=500ms] <prompt> | inspect [--save[=path]] [--question=...] | setup [--dry-run] [--config=path] | summarizer [--port=N] | doctor | recover [--key=...] | runtime")
 }
