@@ -2,12 +2,17 @@ package agent
 
 import (
 	"context"
+	"fmt"
+	"net/url"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
 	"gooddy-acp/internal/aimode"
 	"gooddy-acp/internal/cdp"
 	"gooddy-acp/internal/chrome"
+	"gooddy-acp/internal/jsonx"
 )
 
 // LiveFactory owns one Chrome connection and opens a fresh AI Mode tab for
@@ -80,6 +85,96 @@ func (f *LiveFactory) Close() error {
 
 type liveDriver struct {
 	browser *aimode.Browser
+}
+
+var _ DialogueOpener = (*LiveFactory)(nil)
+
+// OpenDialogue opens a thread address in a visible window of the gooddy Chrome
+// profile: the thread tokens belong to that profile, so any other browser would
+// start a new conversation instead of reopening this one. The returned bool
+// reports that Google asks the person to sign in.
+func (f *LiveFactory) OpenDialogue(ctx context.Context, threadURL string) (bool, error) {
+	if !aimode.IsThreadURL(threadURL) {
+		return false, fmt.Errorf("not a dialogue address: %s", threadURL)
+	}
+	// A headless browser cannot show a window, so the profile is reopened
+	// visibly. The Google sign-in lives in the profile directory and survives
+	// that restart.
+	if err := os.Setenv("GOODDY_HEADLESS", "false"); err != nil {
+		return false, err
+	}
+	client, err := f.browser()
+	if err != nil {
+		return false, err
+	}
+	headless, err := browserIsHeadless(client)
+	if err != nil {
+		return false, err
+	}
+	if headless {
+		if _, err := client.Call("Browser.close", map[string]any{}); err != nil {
+			return false, err
+		}
+		f.dropClient()
+		waitForPortFree(f.Port, 5*time.Second)
+		client, err = f.browser()
+		if err != nil {
+			return false, err
+		}
+	}
+	browser, err := aimode.Attach(client, f.Config)
+	if err != nil {
+		return false, err
+	}
+	// The tab is deliberately left open: the person is looking at it.
+	if err := browser.Navigate(threadURL); err != nil {
+		return false, err
+	}
+	snapshot, err := browser.Snapshot()
+	if err != nil {
+		return false, err
+	}
+	if !snapshot.SignIn {
+		return false, nil
+	}
+	login := "https://accounts.google.com/ServiceLogin?continue=" + url.QueryEscape(threadURL)
+	if err := browser.Navigate(login); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+// browserIsHeadless tells whether the attached Chrome runs without a window.
+func browserIsHeadless(client *cdp.Client) (bool, error) {
+	value, err := client.Call("Browser.getVersion", map[string]any{})
+	if err != nil {
+		return false, err
+	}
+	identity := jsonx.String(jsonx.Field(value, "product")) + " " + jsonx.String(jsonx.Field(value, "userAgent"))
+	return strings.Contains(identity, "HeadlessChrome"), nil
+}
+
+// waitForPortFree waits until a closed browser stops answering on its DevTools
+// port, so the next launch does not attach to a dying process.
+func waitForPortFree(port int, timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if _, err := chrome.DebuggerURL(port, 500*time.Millisecond); err != nil {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// dropClient forgets the shared connection, closing it when it is still open.
+func (f *LiveFactory) dropClient() {
+	f.mu.Lock()
+	client := f.client
+	f.client = nil
+	f.mu.Unlock()
+	if client != nil {
+		_ = client.Close()
+	}
 }
 
 func (d *liveDriver) Prompt(ctx context.Context, prompt string, attachments []aimode.Attachment, onChunk func(string)) (aimode.Result, error) {

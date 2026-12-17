@@ -201,7 +201,7 @@ func TestAvailableCommandsNotificationFollowsSessionNew(t *testing.T) {
 		commandObject, _ := jsonx.Object(command)
 		names = append(names, jsonx.String(commandObject["name"]))
 	}
-	if strings.Join(names, ",") != "sessions,compact" {
+	if strings.Join(names, ",") != "sessions,compact,dialogue" {
 		t.Fatalf("commands = %v", names)
 	}
 }
@@ -595,7 +595,7 @@ func TestRequestDocumentCarriesSummaryAndHistory(t *testing.T) {
 		Summary: "сжатая история прошлых ходов",
 		History: []map[string]any{{"user": "раньше", "assistant": "ответ"}},
 	}
-	document := buildRequestDocument(prompts.Default(), nil, "текущий вопрос", false, nil, compacted)
+	document := buildRequestDocument(prompts.Default(), nil, "текущий вопрос", t.TempDir(), false, nil, compacted)
 	encoded, err := jsonx.Encode(document)
 	if err != nil {
 		t.Fatalf("encode: %v", err)

@@ -105,6 +105,7 @@ type Snapshot struct {
 	Text         string
 	Heading      string
 	Answer       string
+	Markdown     string
 	Complete     bool
 	InputFound   bool
 	InputTag     string
@@ -200,6 +201,7 @@ func (b *Browser) Snapshot() (Snapshot, error) {
 		Text:         jsonx.String(object["text"]),
 		Heading:      jsonx.String(object["heading"]),
 		Answer:       jsonx.String(object["answer"]),
+		Markdown:     jsonx.String(object["markdown"]),
 		Complete:     jsonx.Bool(object["complete"]),
 		InputFound:   jsonx.Bool(object["inputFound"]),
 		InputTag:     jsonx.String(object["inputTag"]),
@@ -357,6 +359,20 @@ func (b *Browser) pressEnter() error {
 }
 
 func (b *Browser) answerOf(snapshot Snapshot) string {
+	// The serialized answer block is the primary source: it keeps paragraphs,
+	// lists and links, while the inline [data-subtree="aimfl"] spans only carry
+	// the first fragment of a multi-paragraph answer.
+	if markdown := strings.TrimSpace(snapshot.Markdown); markdown != "" {
+		headings := countAnswerHeadings(markdown, b.config.Selectors.HeadingPattern)
+		if headings <= 1 {
+			if body := extract.LatestResponse(markdown, b.config.Selectors); body != "" {
+				return extract.CleanAnswerText(body)
+			}
+			if headings == 0 {
+				return extract.CleanAnswerText(markdown)
+			}
+		}
+	}
 	if answer := strings.TrimSpace(snapshot.Answer); answer != "" {
 		return extract.CleanAnswerText(answer)
 	}
@@ -364,13 +380,34 @@ func (b *Browser) answerOf(snapshot Snapshot) string {
 }
 
 func (b *Browser) strategyOf(snapshot Snapshot) string {
-	if strings.TrimSpace(snapshot.Answer) != "" {
+	if strings.TrimSpace(snapshot.Markdown) != "" || strings.TrimSpace(snapshot.Answer) != "" {
 		return "primary"
 	}
 	if extract.LatestResponse(snapshot.Text, b.config.Selectors) != "" {
 		return "text"
 	}
 	return "none"
+}
+
+// countAnswerHeadings counts response headings in a serialized answer, the way
+// countAnswerHeadings does on the Node side. Several headings mean the block
+// spans a whole conversation, so the page text decides which answer is latest.
+func countAnswerHeadings(text string, pattern interface{ MatchString(string) bool }) int {
+	count := 0
+	for _, line := range strings.Split(strings.ReplaceAll(text, "\r", ""), "\n") {
+		trimmed := strings.TrimSpace(line)
+		hashes := 0
+		for hashes < len(trimmed) && hashes < 6 && trimmed[hashes] == '#' {
+			hashes++
+		}
+		if hashes > 0 && hashes < len(trimmed) && (trimmed[hashes] == ' ' || trimmed[hashes] == '\t') {
+			trimmed = strings.TrimSpace(trimmed[hashes:])
+		}
+		if pattern.MatchString(trimmed) {
+			count++
+		}
+	}
+	return count
 }
 
 func normalizeSpace(value string) string {
@@ -573,11 +610,14 @@ func (b *Browser) submit(ctx context.Context, prompt string, onChunk func(string
 			if onChunk != nil && len(answer) > len(streamed) {
 				onChunk(answer[len(streamed):])
 			}
-			// The search URL starts a new conversation when it is opened, so the
-			// link is taken from the AI Mode sidebar: that address reopens this
-			// very dialogue.
-			url := snapshot.URL
-			if link := b.ConversationLink(); link != "" {
+			// Only an address carrying a thread token reopens this dialogue:
+			// the address bar first, because it is the live one, then a sidebar
+			// entry. A plain search URL would start a new conversation, so an
+			// empty URL is better than a misleading link.
+			url := ""
+			if IsThreadURL(snapshot.URL) {
+				url = snapshot.URL
+			} else if link := b.ConversationLink(); IsThreadURL(link) {
 				url = link
 			}
 			return Result{Answer: answer, Strategy: b.strategyOf(snapshot), Complete: true, URL: url}, nil

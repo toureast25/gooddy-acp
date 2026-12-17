@@ -266,20 +266,76 @@ func runAsk(args []string) {
 // runInspect asks one question and reports how the answer is marked up. With
 // --save it refreshes the HTML fixture the extraction tests use, which is how a
 // Google layout change is met with a selector instead of a guess.
+// printLinkCandidates shows what the page offers as an address for this
+// dialogue: the address bar first, then every anchor with a thread token, so it
+// is visible which one would reopen the conversation.
+func printLinkCandidates(browser *aimode.Browser) {
+	candidates, err := browser.LinkCandidates()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "link candidates: %v\n", err)
+		return
+	}
+	fmt.Printf("candidates: %d\n", len(candidates))
+	for index, candidate := range candidates {
+		marker := " "
+		if candidate.Current {
+			marker = "*"
+		}
+		fmt.Printf("%s%2d %s\n    href: %s\n    text: %s\n    role: %q parent: %q\n",
+			marker, index, candidate.Role, candidate.Href, candidate.Text, candidate.Role, candidate.Parent)
+	}
+	fmt.Printf("link: %s\n", browser.ConversationLink())
+}
+
+// printHistory shows what the AI Mode history panel of this profile lists: the
+// account keeps the threads, so an entry here is the thread another browser
+// signed into the same account can open.
+func printHistory(browser *aimode.Browser) {
+	opened, triggers, entries, err := browser.HistoryThreads()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "history: %v\n", err)
+		return
+	}
+	fmt.Printf("history opened: %t\n", opened)
+	for _, trigger := range triggers {
+		fmt.Printf("trigger: %s\n", trigger)
+	}
+	fmt.Printf("history threads: %d\n", len(entries))
+	for index, entry := range entries {
+		// Only a thread address reopens a dialogue; the history entries
+		// themselves are buttons without a URL, so the labels above are the
+		// only trace they leave.
+		if !entry.Current {
+			continue
+		}
+		fmt.Printf("%2d %s\n    href: %s\n", index, entry.Text, entry.Href)
+	}
+}
+
 func runInspect(args []string) {
 	port := chrome.Port()
 	config := aimode.DefaultConfig()
 	question := "Reply with exactly one word: OK"
 	save := false
+	links := false
+	history := false
 	savePath := filepath.Join("test", "fixtures", "google-aimode.html")
+	words := make([]string, 0, len(args))
 	for index := 0; index < len(args); index++ {
 		arg := args[index]
 		switch {
 		case arg == "--save":
 			save = true
+		case arg == "--links":
+			links = true
+		case arg == "--history":
+			history = true
 		case strings.HasPrefix(arg, "--save="):
 			save = true
 			savePath = strings.TrimPrefix(arg, "--save=")
+		case arg == "--question" && index+1 < len(args):
+			index++
+			question = args[index]
 		case strings.HasPrefix(arg, "--question="):
 			question = strings.TrimPrefix(arg, "--question=")
 		case strings.HasPrefix(arg, "--port="):
@@ -291,9 +347,13 @@ func runInspect(args []string) {
 		case strings.HasPrefix(arg, "--poll="):
 			config.PollInterval = parseDuration("--poll", strings.TrimPrefix(arg, "--poll="))
 		default:
-			question = strings.Join(args[index:], " ")
-			index = len(args)
+			// A flag may follow the question, so positional words are collected
+			// instead of swallowing everything from here on.
+			words = append(words, arg)
 		}
+	}
+	if len(words) > 0 {
+		question = strings.Join(words, " ")
 	}
 
 	endpoint, launched, err := chrome.Ensure(port, 25*time.Second)
@@ -327,6 +387,14 @@ func runInspect(args []string) {
 	}
 	fmt.Printf("strategy: %s\ncomplete: %t\nurl: %s\nanswer: %s\nmarkup: %d bytes\n",
 		result.Strategy, result.Complete, result.URL, strings.TrimSpace(result.Answer), len(markup))
+	if links {
+		printLinkCandidates(browser)
+	}
+	if history {
+		printHistory(browser)
+	}
+	printCodeReport(browser)
+	printAnswerMarkdown(browser)
 
 	if !save {
 		return
@@ -344,6 +412,38 @@ func runInspect(args []string) {
 		fail(err)
 	}
 	fmt.Printf("fixture: %s\n", savePath)
+}
+
+// printCodeReport shows every code candidate of the answer with the properties
+// that make the serializer skip it, which is how a missing code block in the
+// chat is traced to a rule instead of a guess.
+func printCodeReport(browser *aimode.Browser) {
+	report, err := browser.CodeBlocks()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "code blocks: %v\n", err)
+		return
+	}
+	fmt.Printf("code: found=%d parent=%t aimc=%t\n", report.Found, report.Parent, report.Aimc)
+	for index, element := range report.Elements {
+		fmt.Printf("%2d chain: %s\n    tag=%s role=%q aria-hidden=%q hidden=%q display=%q white-space=%q shadow=%q inParent=%t inAimc=%t inAimfl=%t text=%d\n    sample: %s\n",
+			index, element.Chain, element.Tag, element.Role, element.AriaHidden, element.Hidden,
+			element.Display, element.WhiteSpace, element.Shadow, element.InParent, element.InAimc,
+			element.InAimfl, element.TextLength, element.Sample)
+	}
+}
+
+// printAnswerMarkdown prints the serialized answer, the exact text the provider
+// turns into the chat message.
+func printAnswerMarkdown(browser *aimode.Browser) {
+	markdown, scriptError, err := browser.AnswerMarkdown()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "markdown: %v\n", err)
+		return
+	}
+	if scriptError != "" {
+		fmt.Fprintf(os.Stderr, "markdown script error: %s\n", scriptError)
+	}
+	fmt.Printf("markdown: %d bytes\n---\n%s\n---\n", len(markdown), markdown)
 }
 
 func parsePort(value string) int {

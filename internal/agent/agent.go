@@ -12,8 +12,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -57,6 +57,14 @@ type Driver interface {
 // DriverFactory opens a tab for a session on first use.
 type DriverFactory interface {
 	New(ctx context.Context) (Driver, error)
+}
+
+// DialogueOpener opens a thread address in a browser window the person can look
+// at. Only the factory that owns the gooddy Chrome profile can do it: the
+// thread tokens live in that profile, so another browser would start a new
+// conversation.
+type DialogueOpener interface {
+	OpenDialogue(ctx context.Context, threadURL string) (needsSignIn bool, err error)
 }
 
 // Config holds the ACP-layer settings.
@@ -149,6 +157,7 @@ type session struct {
 	modeTools      []string
 	modeMCP        modes.MCP
 	appliedContext map[string]string
+	threadURL      string
 }
 
 // Agent is the ACP request handler.
@@ -361,6 +370,10 @@ func (a *Agent) availableCommands() []any {
 			"description": "Summarize the current dialogue with Coddy's instruction and continue in a new Google AI Mode dialogue",
 		})
 	}
+	commands = append(commands, map[string]any{
+		"name":        "dialogue",
+		"description": "Open the current Google AI Mode dialogue in a visible window of the gooddy Chrome profile",
+	})
 	return commands
 }
 
@@ -429,12 +442,15 @@ func (a *Agent) newSession(id string, params any) *session {
 		id = newSessionID()
 	}
 	cwd := jsonx.String(jsonx.Field(params, "cwd"))
-	if cwd == "" {
-		cwd, _ = os.Getwd()
+	if strings.TrimSpace(cwd) == "" {
+		// stdout carries the ACP protocol, so the note goes to stderr: it says
+		// whether the client sent a workspace at all, which is the first thing
+		// to check when the model names the wrong folder.
+		fmt.Fprintln(os.Stderr, "gooddy: session/new carried no cwd, falling back to", workspaceFolder(""))
 	}
 	s := &session{
 		id:             id,
-		cwd:            cwd,
+		cwd:            workspaceFolder(cwd),
 		mode:           defaultMode,
 		systemPrompt:   systemPromptOf(params),
 		grants:         make(map[string]bool),
@@ -486,14 +502,30 @@ func refusalText(phrase string, interrupted bool) string {
 		"Автоматический контекст к каждому вопросу включается GOODDY_ASK_CONTEXT=1 (по умолчанию включён)."
 }
 
-// askContextValues describes where the provider runs: Google answers a
+// workspaceFolder is where the session's tools run. The ACP client sends it in
+// session/new; the process directory is only a fallback for a client that does
+// not send one. The path stays as the person would type it: absolute and clean,
+// with the native separators of this machine.
+func workspaceFolder(cwd string) string {
+	value := strings.TrimSpace(cwd)
+	if value == "" {
+		current, err := os.Getwd()
+		if err != nil {
+			return "unknown"
+		}
+		value = current
+	}
+	if absolute, err := filepath.Abs(value); err == nil {
+		value = absolute
+	}
+	return filepath.Clean(value)
+}
+
+// askContextValues describes where the session works: Google answers a
 // self-contained question better than a bare pronoun, and the person can see
 // what was actually sent when an answer looks off.
-func askContextValues(prompt string) map[string]any {
-	folder, err := os.Getwd()
-	if err != nil {
-		folder = "unknown"
-	}
+func askContextValues(folder, prompt string) map[string]any {
+	folder = workspaceFolder(folder)
 	harness := "Coddy"
 	if strings.TrimSpace(os.Getenv("CODDY_HOME")) == "" {
 		harness = "unknown ACP client"
@@ -516,14 +548,14 @@ func askContextValues(prompt string) map[string]any {
 // context, the tools array and the input. On a tool round the input is the
 // function_call_output list — the second step of the Responses API — so the
 // provider sends one document instead of several attachments.
-func buildRequestDocument(promptSet prompts.Set, toolList []*tools.Tool, prompt string, hasAttachments bool, results []tools.CallResult, compacted compaction.Result) map[string]any {
+func buildRequestDocument(promptSet prompts.Set, toolList []*tools.Tool, prompt string, cwd string, hasAttachments bool, results []tools.CallResult, compacted compaction.Result) map[string]any {
 	document := map[string]any{
 		"instructions": strings.Join([]string{
 			promptSet.Text("askContextRole"),
 			promptSet.Text("askContextInstructions"),
 			promptSet.Text("askContextConstraints"),
 		}, "\n\n"),
-		"context": askSystemText(promptSet, askContextValues(prompt), hasAttachments),
+		"context": askSystemText(promptSet, askContextValues(cwd, prompt), hasAttachments),
 		"tools":   tools.Functions(toolList),
 	}
 	// Compaction keeps the document small: the older turns become a summary, the
@@ -593,23 +625,41 @@ func encodeJSON(value any) string {
 	return string(data)
 }
 
-// inlineResults repeats the tool results in the prompt in a short form. The
-// full payload stays in the request document, but a follow-up that only points
-// at a file sometimes stalls Google, and a self-contained prompt does not.
+// inlineResults repeats the tool results in the prompt in a short form. A
+// follow-up that only points at a file sometimes stalls Google, so a
+// self-contained prompt keeps the next round independent of attachments.
 func inlineResults(results []tools.CallResult) string {
 	lines := make([]string, 0, len(results))
 	for _, result := range results {
 		text := result.Text
-		if result.IsError {
+		if result.IsError && !strings.HasPrefix(text, "Error:") {
 			text = "Error: " + text
 		}
 		text = strings.Join(strings.Fields(text), " ")
-		if len(text) > 600 {
-			text = text[:600] + "…"
+		if runes := []rune(text); len(runes) > 600 {
+			text = string(runes[:600]) + "…"
 		}
 		lines = append(lines, "- "+result.Call.ID+": "+text)
 	}
 	return strings.Join(lines, "\n")
+}
+
+// followUpPrompt renders the tool-results round. Prompts saved by an older
+// setup have no {results} placeholder, so the results are appended instead of
+// silently lost.
+func followUpPrompt(promptSet prompts.Set, question string, results []tools.CallResult) string {
+	template, resultsText := promptSet.Text("toolResults"), inlineResults(results)
+	text := prompts.Render(template, map[string]any{
+		"question": question,
+		"results":  resultsText,
+	})
+	if !strings.Contains(template, "{question}") {
+		text = "Исходная задача пользователя:\n" + question + "\n\n" + text
+	}
+	if !strings.Contains(template, "{results}") {
+		text += "\n\n" + resultsText
+	}
+	return text
 }
 
 // askSystemText builds the [system] part. Everything the provider knows about
@@ -690,6 +740,10 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 		a.scheduleIdleClose(s)
 	}()
 
+	if commandName(text) == "dialogue" {
+		return a.runDialogueCommand(runCtx, s)
+	}
+
 	driver, err := a.driverFor(runCtx, s)
 	if err != nil {
 		// The user message is already in Coddy, so a browser that cannot start
@@ -751,44 +805,98 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 		compacted := compaction.Apply(history, compactionSettings(), promptSet)
 		if round == 0 {
 			roundAttachments = append(roundAttachments, requestAttachment(
-				buildRequestDocument(promptSet, toolList, text, len(roundAttachments) > 0, nil, compacted)))
+				buildRequestDocument(promptSet, toolList, text, s.cwd, len(roundAttachments) > 0, nil, compacted)))
 			turnPrompt = text
 		} else {
+			// A follow-up in a dialogue that has just answered is unreliable —
+			// the input sometimes never accepts the text — so the round starts
+			// from a clean page with everything it needs in the prompt itself.
+			if resetter, ok := driver.(interface{ Reset() error }); ok {
+				_ = resetter.Reset()
+			}
+			// The full results stay in the request document, while the short
+			// form in the prompt keeps the round self-contained even when the
+			// attachment upload is the part Google stalls on.
 			roundAttachments = append(roundAttachments, requestAttachment(
-				buildRequestDocument(promptSet, toolList, "", false, pending, compacted)))
-			// The results are in the request document, but Google sometimes
-			// stalls on a follow-up that only points at a file, so the same
-			// results are repeated in the prompt in a short form.
-			turnPrompt = promptSet.Text("toolResults") + "\n\n" + inlineResults(pending)
+				buildRequestDocument(promptSet, toolList, text, s.cwd, len(roundAttachments) > 0, pending, compacted)))
+			turnPrompt = followUpPrompt(promptSet, text, pending)
 		}
 
 		streamedAny := false
-		answer, err := driver.Prompt(runCtx, turnPrompt, roundAttachments, func(delta string) {
-			if strings.TrimSpace(delta) != "" {
-				streamedAny = true
+		var buffered strings.Builder
+		var answer aimode.Result
+		var promptErr error
+		// A refusal on a tool round is Google rejecting the protocol message,
+		// not the user's task. It happens often enough on long file results to
+		// be worth a retry: the follow-up prompt already carries the results
+		// inline, so the retry drops the attachment that usually triggers it.
+		const maxRefusalRetries = 2
+		for attempt := 0; attempt <= maxRefusalRetries; attempt++ {
+			if attempt > 0 {
+				if resetter, ok := driver.(interface{ Reset() error }); ok {
+					_ = resetter.Reset()
+				}
+				buffered.Reset()
+				streamedAny = false
 			}
-			emit(filter.Push(delta))
-		})
-		if err != nil {
+			attemptAttachments := roundAttachments
+			if attempt > 0 {
+				attemptAttachments = nil
+			}
+			answer, promptErr = driver.Prompt(runCtx, turnPrompt, attemptAttachments, func(delta string) {
+				if strings.TrimSpace(delta) != "" {
+					streamedAny = true
+				}
+				if round == 0 {
+					emit(filter.Push(delta))
+				} else {
+					buffered.WriteString(delta)
+				}
+			})
+			if promptErr != nil {
+				break
+			}
+			_, refused := extract.Refusal(answer.Answer, extract.DefaultSelectors())
+			if !refused || round == 0 || attempt == maxRefusalRetries {
+				break
+			}
+		}
+		if promptErr != nil {
 			if runCtx.Err() != nil {
 				return map[string]any{"stopReason": "cancelled"}, nil
 			}
 			// Same rule as above: a failure in the middle of a turn is part of
 			// the answer, not a failed request. A JSON-RPC error would make
 			// Coddy drop the whole turn and lose what was already said.
-			emit(filter.Finish())
-			emit("\n\n" + turnFailureText(err))
+			if round == 0 {
+				emit(filter.Finish())
+			}
+			emit("\n\n" + turnFailureText(promptErr))
 			return map[string]any{"stopReason": "end_turn"}, nil
 		}
-		emit(filter.Finish())
 		if phrase, refused := extract.Refusal(answer.Answer, extract.DefaultSelectors()); refused {
 			// Google declined this particular question. The turn still ends
 			// normally so the dialogue stays in Coddy, and the person sees why
-			// the answer is missing instead of an empty message.
+			// the answer is missing instead of an empty message. A refused tool
+			// round never streamed its text, so only the explanation is shown.
+			if round == 0 {
+				emit(filter.Finish())
+			}
 			emit("\n\n" + refusalText(phrase, streamedAny))
+			s.rememberThreadURL(answer.URL)
 			emit(dialogueLinkText(promptSet, answer.URL))
 			return map[string]any{"stopReason": "end_turn"}, nil
 		}
+		if round > 0 {
+			if buffered.Len() > 0 {
+				emit(filter.Push(buffered.String()))
+			} else if strings.TrimSpace(answer.Answer) != "" {
+				// A driver that does not stream deltas still has the answer in
+				// the result, and the buffered round must not lose it.
+				emit(filter.Push(answer.Answer))
+			}
+		}
+		emit(filter.Finish())
 		if len(updates) > 0 && len(roundAttachments) > 0 {
 			for name, fingerprint := range pack.fingerprints {
 				applied[name] = fingerprint
@@ -813,6 +921,7 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 				s.history = append(s.history, map[string]any{"user": text, "assistant": answer.Answer})
 				s.mu.Unlock()
 			}
+			s.rememberThreadURL(answer.URL)
 			emit(dialogueLinkText(promptSet, answer.URL))
 			return map[string]any{"stopReason": "end_turn"}, nil
 		}
@@ -871,6 +980,90 @@ func firstLine(text string) string {
 		runes = runes[:100]
 	}
 	return string(runes)
+}
+
+// rememberThreadURL keeps the address of the current dialogue, so /dialogue can
+// reopen it later without asking Google again.
+func (s *session) rememberThreadURL(value string) {
+	if !aimode.IsThreadURL(value) {
+		return
+	}
+	s.mu.Lock()
+	s.threadURL = value
+	s.mu.Unlock()
+}
+
+// commandName is the name of a slash command the person sent instead of a
+// question, or "" for an ordinary message.
+func commandName(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, "/") {
+		return ""
+	}
+	name := strings.TrimPrefix(trimmed, "/")
+	if index := strings.IndexAny(name, " \t\r\n"); index >= 0 {
+		name = name[:index]
+	}
+	return strings.ToLower(name)
+}
+
+// runDialogueCommand opens the current dialogue in a visible window of the
+// gooddy Chrome profile. The chat link carries the thread tokens of that
+// profile, so a browser using another profile would start a new conversation.
+func (a *Agent) runDialogueCommand(ctx context.Context, s *session) (any, error) {
+	emit := func(text string) {
+		a.update(s.id, map[string]any{
+			"sessionUpdate": "agent_message_chunk",
+			"content":       map[string]any{"type": "text", "text": text},
+		})
+	}
+	s.mu.Lock()
+	threadURL := s.threadURL
+	s.mu.Unlock()
+	if !aimode.IsThreadURL(threadURL) {
+		emit("В этой сессии ещё нет адреса диалога с токенами треда — задайте вопрос, и после ответа команда сможет открыть его. " +
+			"Историю прошлых диалогов видно в вашем браузере: google.com/ai → «История режима ИИ».")
+		return map[string]any{"stopReason": "end_turn"}, nil
+	}
+	opener, ok := a.factory.(DialogueOpener)
+	if !ok {
+		emit("Этот провайдер не умеет открывать окно браузера сам: откройте диалог в профиле Chrome gooddy по адресу " + threadURL)
+		return map[string]any{"stopReason": "end_turn"}, nil
+	}
+	// Opening the thread may restart a headless Chrome as a visible one, which
+	// kills the tab every session was driving: drop those drivers first.
+	a.resetDrivers()
+	needsSignIn, err := opener.OpenDialogue(ctx, threadURL)
+	if err != nil {
+		emit("Не удалось открыть диалог: " + err.Error())
+		return map[string]any{"stopReason": "end_turn"}, nil
+	}
+	if needsSignIn {
+		emit("Открыл окно Chrome профиля gooddy, но Google просит войти. Войдите под нужным аккаунтом и повторите /dialogue.")
+		return map[string]any{"stopReason": "end_turn"}, nil
+	}
+	emit("Диалог открыт в окне Chrome профиля gooddy: " + threadURL)
+	return map[string]any{"stopReason": "end_turn"}, nil
+}
+
+// resetDrivers drops the tabs every session was driving, so the next prompt
+// attaches a fresh one after the browser has been restarted.
+func (a *Agent) resetDrivers() {
+	a.mu.Lock()
+	sessions := make([]*session, 0, len(a.sessions))
+	for _, s := range a.sessions {
+		sessions = append(sessions, s)
+	}
+	a.mu.Unlock()
+	for _, s := range sessions {
+		s.mu.Lock()
+		driver := s.driver
+		s.driver = nil
+		s.mu.Unlock()
+		if driver != nil {
+			_ = driver.Close()
+		}
+	}
 }
 
 func (a *Agent) driverFor(ctx context.Context, s *session) (Driver, error) {

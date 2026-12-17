@@ -176,6 +176,9 @@ func runRecover(args []string) {
 		fmt.Println("answer:  not stored, and the dialogue URL is unknown")
 		return
 	}
+	if !aimode.IsThreadURL(entry.DialogueURL) {
+		fail(fmt.Errorf("the ledger URL carries no thread token, so opening it would start a new Google query instead of the dialogue: %s", entry.DialogueURL))
+	}
 	answer, err := fetchAnswer(entry.DialogueURL)
 	if err != nil {
 		fail(err)
@@ -202,6 +205,9 @@ func firstLine(value string) string {
 }
 
 func fetchAnswer(dialogueURL string) (string, error) {
+	if !aimode.IsThreadURL(dialogueURL) {
+		return "", fmt.Errorf("not a dialogue address: %s", dialogueURL)
+	}
 	endpoint, _, err := chrome.Ensure(chrome.Port(), 25*time.Second)
 	if err != nil {
 		return "", err
