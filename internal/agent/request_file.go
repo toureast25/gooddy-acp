@@ -17,8 +17,13 @@ const requestFileName = "coddy-request.md"
 // pointerPrompt is what the person's request shrinks to in the input field when
 // the full text goes as a file. It must stay short: the whole point is that the
 // typed text is far below the input limit.
-const pointerPrompt = "Запрос целиком — в приложении " + requestFileName + ". " +
-	"Прочитай его полностью и ответь на него. Если файл недоступен, скажи об этом прямо."
+//
+// The file is not named here on purpose. Google gives the model the content of
+// every attachment but not their names, so a pointer that names the file makes
+// the answer start with «Файл coddy-request.md недоступен» even though the whole
+// request arrived: the model just cannot match what it was given to that name.
+const pointerPrompt = "Запрос целиком — в приложенном файле запроса. " +
+	"Прочитай его полностью и ответь на него. Если вложенных файлов нет, скажи об этом прямо."
 
 // pointerPromptInline is the prefix of the retry prompt when the attachment
 // channel is not available: the same instruction, without promising a file.
