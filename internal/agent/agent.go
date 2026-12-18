@@ -967,6 +967,7 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 		const maxRefusalRetries = 2
 		const maxSubmissionRetries = 2
 		refusalRetries, submissionRetries := 0, 0
+		attachmentsDropped := false
 		for attempt := 0; ; attempt++ {
 			if attempt > 0 {
 				if resetter, ok := driver.(interface{ Reset() error }); ok {
@@ -978,6 +979,13 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 			attemptAttachments := roundAttachments
 			attemptPrompt := turnPrompt
 			if refusalRetries > 0 || submissionRetries > 1 {
+				// Dropping the files is the last resort, and it must not pass
+				// silently: Google answers about a picture it cannot see, and the
+				// person has to know the attachment never arrived.
+				if round == 0 && len(attemptAttachments) > 0 && !attachmentsDropped {
+					attachmentsDropped = true
+					emit("\n\n⚠️ Вложения не прикрепились к запросу — Google отвечает без них.\n\n")
+				}
 				attemptAttachments = nil
 				if over {
 					// Without the file the pointer would promise an attachment
