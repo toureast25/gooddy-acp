@@ -520,6 +520,28 @@ func turnFailureText(err error) string {
 	return "Google AI Mode did not answer this turn: " + err.Error()
 }
 
+// SubmissionFailed reports that Google never took the prompt: the composer kept
+// the query instead of starting a turn. Only a fresh page clears that state, so
+// this is the one failure the caller retries in a new tab.
+func SubmissionFailed(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "did not accept the programmatic submission")
+}
+
+// promptWithFreshPage sends one prompt and, when Google did not accept it,
+// repeats it once on a fresh AI Mode page. The files go with the repeat: the
+// composer state that swallowed the first attempt is cleared by the reload,
+// while the attachments are the payload this prompt cannot work without.
+func promptWithFreshPage(ctx context.Context, driver Driver, prompt string, attachments []aimode.Attachment) (aimode.Result, error) {
+	answer, err := driver.Prompt(ctx, prompt, attachments, nil)
+	if err == nil || !SubmissionFailed(err) || ctx.Err() != nil {
+		return answer, err
+	}
+	if resetter, ok := driver.(interface{ Reset() error }); ok {
+		_ = resetter.Reset()
+	}
+	return driver.Prompt(ctx, prompt, attachments, nil)
+}
+
 // refusalText explains a refusal instead of leaving an empty answer. When part
 // of the answer was already streamed, it says so: the flow really was cut.
 func refusalText(phrase string, interrupted bool) string {
@@ -820,7 +842,32 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 		})
 		return map[string]any{"stopReason": "end_turn"}, nil
 	}
-	a.resumeThread(s, driver)
+	threadOpen := a.resumeThread(s, driver)
+	if !threadOpen {
+		// The saved thread did not open, so this turn runs in a new one. The
+		// previous turns travel with the question as a file: a dialogue that
+		// cannot be reopened must still keep its context.
+		if carried, ok := a.carryHistoryAttachment(s); ok {
+			attachments = append(attachments, carried)
+			a.update(s.id, map[string]any{
+				"sessionUpdate": "agent_message_chunk",
+				"content": map[string]any{"type": "text",
+					"text": "Прошлые ходы этого чата приложены файлом coddy-conversation.md.\n\n"},
+			})
+		} else {
+			a.update(s.id, map[string]any{
+				"sessionUpdate": "agent_message_chunk",
+				"content": map[string]any{"type": "text",
+					"text": "Контекста прошлых ходов в нём нет.\n\n"},
+			})
+		}
+	} else if a.restoreFromDialog(s, driver) {
+		// A chat reopened from history arrives as a fresh ACP session with no
+		// thread of its own: the Google dialogue it was talking to still holds
+		// every message, so the transcript is rebuilt from it and the turn goes
+		// on in the same dialogue instead of starting a new one.
+		a.resumeThread(s, driver)
+	}
 
 	modeConfig, ok := modes.Read(a.config.ModesPath)[mode]
 	if !ok {
@@ -911,8 +958,16 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 		// not the user's task. It happens often enough on long file results to
 		// be worth a retry: the follow-up prompt already carries the results
 		// inline, so the retry drops the attachment that usually triggers it.
+		// A submission failure is different: the composer kept the query with a
+		// disabled Send button, and only a fresh page clears that state, so the
+		// round is repeated there. The first repeat keeps the files: the payload
+		// was never the problem, and dropping an image the person attached makes
+		// Google answer about a picture it cannot see. Only the last repeat drops
+		// them, so a stuck chip still cannot kill the whole turn.
 		const maxRefusalRetries = 2
-		for attempt := 0; attempt <= maxRefusalRetries; attempt++ {
+		const maxSubmissionRetries = 2
+		refusalRetries, submissionRetries := 0, 0
+		for attempt := 0; ; attempt++ {
 			if attempt > 0 {
 				if resetter, ok := driver.(interface{ Reset() error }); ok {
 					_ = resetter.Reset()
@@ -922,7 +977,7 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 			}
 			attemptAttachments := roundAttachments
 			attemptPrompt := turnPrompt
-			if attempt > 0 {
+			if refusalRetries > 0 || submissionRetries > 1 {
 				attemptAttachments = nil
 				if over {
 					// Without the file the pointer would promise an attachment
@@ -942,12 +997,20 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 				}
 			})
 			if promptErr != nil {
+				if SubmissionFailed(promptErr) && submissionRetries < maxSubmissionRetries && runCtx.Err() == nil {
+					submissionRetries++
+					if round == 0 {
+						emit("\n\nПереспрашиваю в новой вкладке Google AI Mode.\n\n")
+					}
+					continue
+				}
 				break
 			}
 			_, refused := extract.Refusal(answer.Answer, extract.DefaultSelectors())
-			if !refused || round == 0 || attempt == maxRefusalRetries {
+			if !refused || round == 0 || refusalRetries >= maxRefusalRetries {
 				break
 			}
+			refusalRetries++
 		}
 		if promptErr != nil {
 			if runCtx.Err() != nil {
@@ -1180,7 +1243,7 @@ func (a *Agent) runCompactCommand(ctx context.Context, s *session) (any, error) 
 	a.resumeThread(s, driver)
 	promptSet := prompts.Read(a.config.PromptsPath)
 	instruction := aimode.Attachment{Name: "coddy-compaction-instruction.md", Data: []byte(compaction.Prompt(promptSet))}
-	raw, err := driver.Prompt(ctx, "/compact", []aimode.Attachment{instruction}, nil)
+	raw, err := promptWithFreshPage(ctx, driver, "/compact", []aimode.Attachment{instruction})
 	if err != nil {
 		announce(turnFailureText(err))
 		return map[string]any{"stopReason": "end_turn"}, nil
@@ -1210,7 +1273,7 @@ func (a *Agent) runCompactCommand(ctx context.Context, s *session) (any, error) 
 		announce(turnFailureText(err))
 		return map[string]any{"stopReason": "end_turn"}, nil
 	}
-	answer, err := next.Prompt(ctx, seed, []aimode.Attachment{handoff}, nil)
+	answer, err := promptWithFreshPage(ctx, next, seed, []aimode.Attachment{handoff})
 	if err != nil {
 		announce(turnFailureText(err))
 		return map[string]any{"stopReason": "end_turn"}, nil
@@ -1225,33 +1288,81 @@ func (a *Agent) runCompactCommand(ctx context.Context, s *session) (any, error) 
 }
 
 // resumeThread reopens the saved Google thread on a freshly attached tab. When
-// Google no longer has that conversation the turn continues in a new one, and
-// the person is told instead of silently losing the history.
-func (a *Agent) resumeThread(s *session, driver Driver) {
+// Google no longer has that conversation the turn continues in a new one: the
+// caller is told so and carries the previous turns into the new thread as a
+// file, because a dialog that cannot be reopened must still keep its context.
+// ok is false only when a saved thread was there and did not open.
+func (a *Agent) resumeThread(s *session, driver Driver) bool {
 	s.mu.Lock()
 	target := s.pendingResume
 	marker := s.resumeMarker
 	s.pendingResume = ""
 	s.mu.Unlock()
 	if !aimode.IsThreadURL(target) {
-		return
+		return true
 	}
 	resumer, ok := driver.(ThreadResumer)
 	if !ok {
-		return
+		return true
 	}
 	restored, err := resumer.ResumeThread(target, marker)
 	if err != nil {
 		a.config.Log("Dialogue resume failed: " + err.Error())
 	}
 	if restored {
-		return
+		return true
+	}
+	// A second try on a clean AI Mode page: a tab that spent an idle period on a
+	// stale page sometimes opens the thread only after it is reset.
+	if resetter, ok := driver.(interface{ Reset() error }); ok {
+		if resetErr := resetter.Reset(); resetErr != nil {
+			a.config.Log("Page reset before the second resume failed: " + resetErr.Error())
+		} else if restored, retryErr := resumer.ResumeThread(target, marker); retryErr != nil {
+			a.config.Log("Dialogue resume failed on the retry: " + retryErr.Error())
+		} else if restored {
+			return true
+		}
 	}
 	a.update(s.id, map[string]any{
 		"sessionUpdate": "agent_message_chunk",
 		"content": map[string]any{"type": "text",
-			"text": "⚠️ Прежний диалог в Google AI Mode не открылся, продолжаю в новом — контекста прошлых ходов в нём нет.\n\n"},
+			"text": "⚠️ Прежний диалог в Google AI Mode не открылся, продолжаю в новом. "},
 	})
+	return false
+}
+
+// carryHistoryAttachment hands the previous turns of the chat to a new Google
+// thread: a dialog that cannot be reopened would otherwise start from nothing,
+// and the person would have to repeat what was already said.
+func (a *Agent) carryHistoryAttachment(s *session) (aimode.Attachment, bool) {
+	s.mu.Lock()
+	turns := append([]map[string]any(nil), s.history...)
+	s.mu.Unlock()
+	if len(turns) == 0 {
+		return aimode.Attachment{}, false
+	}
+	var builder strings.Builder
+	builder.WriteString("# Прошлые ходы этого чата\n\n")
+	builder.WriteString("Прежний диалог в Google AI Mode открыть не удалось, поэтому беседа продолжается в новом. ")
+	builder.WriteString("Ниже — то, что уже было сказано в этом чате: короткие ходы, на которые нужно опираться, как на уже обсуждённое.\n")
+	const budget = 60_000
+	for index := len(turns) - 1; index >= 0; index-- {
+		turn := turns[index]
+		question := strings.TrimSpace(jsonx.String(turn["user"]))
+		answer := strings.TrimSpace(jsonx.String(turn["assistant"]))
+		if question == "" {
+			continue
+		}
+		block := "\n## Пользователь\n" + cutRunes(question, 4000) + "\n\n## Ответ\n" + cutRunes(answer, 8000) + "\n"
+		if builder.Len()+len(block) > budget {
+			break
+		}
+		builder.WriteString(block)
+	}
+	if builder.Len() == 0 {
+		return aimode.Attachment{}, false
+	}
+	return aimode.Attachment{Name: "coddy-conversation.md", Data: []byte(builder.String())}, true
 }
 
 // commandName is the name of a slash command the person sent instead of a

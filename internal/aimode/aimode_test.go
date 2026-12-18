@@ -55,6 +55,23 @@ func TestAnswerFallsBackToTheLatestTextResponse(t *testing.T) {
 	}
 }
 
+// Google sometimes keeps every block of the dialogue under one parent, so the
+// serialized block covers several answers. The answer of this turn must be the
+// part after the last response heading, never the whole conversation.
+func TestAnswerNarrowsAWholeDialogueBlockToTheLastResponse(t *testing.T) {
+	browser := &Browser{config: DefaultConfig()}
+	snapshot := Snapshot{Markdown: "### Ответ в режиме ИИ, исходный запрос: \"первый\"\n\nПервый ответ.\n\n" +
+		"### Ответ в режиме ИИ, исходный запрос: \"второй\"\n\nВторой ответ.\n\n```bsl\nФункция А() Экспорт\nКонецФункции\n```\n\n" +
+		"Попробовать без персонализации"}
+	got := browser.answerOf(snapshot)
+	if !strings.Contains(got, "Второй ответ") || !strings.Contains(got, "КонецФункции") {
+		t.Fatalf("the answer of this turn is missing: %q", got)
+	}
+	if strings.Contains(got, "Первый ответ") {
+		t.Fatalf("the previous answer leaked into this one: %q", got)
+	}
+}
+
 func TestDefaultConfigMatchesTheNodeDefaults(t *testing.T) {
 	t.Setenv("GOODDY_GOOGLE_URL", "")
 	t.Setenv("GOODDY_TIMEOUT_MS", "")

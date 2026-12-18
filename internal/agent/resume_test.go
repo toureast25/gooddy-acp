@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"gooddy-acp/internal/dialogues"
 )
@@ -147,4 +148,54 @@ func TestSessionsCommandExplainsAnEmptyStore(t *testing.T) {
 	if text := streamedText(t, capture); !strings.Contains(text, "Сохранённых привязок нет") {
 		t.Fatalf("streamed = %q", text)
 	}
+}
+
+// A thread that does not reopen must not cost the chat its history: the turns
+// already said travel into the new thread as a file, and the person is told so.
+func TestLostDialogueCarriesTheHistoryIntoTheNewThread(t *testing.T) {
+	driver := &resumeDriver{restored: false}
+	driver.answer = "OK"
+	driver.url = "https://www.google.com/search?q=hi&udm=50&mtid=abc&mstk=def"
+	agent, capture := newAgent(t, &resumeFactory{driver: driver})
+	agent.config.IdleClose = 20 * time.Millisecond
+	sessionID := newSession(t, agent)
+
+	promptText(t, agent, sessionID, "первый вопрос")
+
+	// The idle close drops the tab, so the next turn takes a fresh one and has
+	// to reopen the saved thread.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		agent.mu.Lock()
+		s := agent.sessions[sessionID]
+		agent.mu.Unlock()
+		s.mu.Lock()
+		dropped := s.driver == nil
+		s.mu.Unlock()
+		if dropped {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	promptText(t, agent, sessionID, "второй вопрос")
+
+	text := streamedText(t, capture)
+	if !strings.Contains(text, "Прежний диалог") || !strings.Contains(text, "coddy-conversation.md") {
+		t.Fatalf("the person is not told that the history travels with the question: %q", text)
+	}
+	if len(driver.attachments) < 2 {
+		t.Fatalf("attachments = %d", len(driver.attachments))
+	}
+	carried := driver.attachments[len(driver.attachments)-1]
+	for _, item := range carried {
+		if item.Name != "coddy-conversation.md" {
+			continue
+		}
+		if !strings.Contains(string(item.Data), "первый вопрос") {
+			t.Fatalf("the carried history has no previous turn: %q", string(item.Data))
+		}
+		return
+	}
+	t.Fatalf("no coddy-conversation.md attachment: %v", carried)
 }

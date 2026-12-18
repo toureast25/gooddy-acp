@@ -46,7 +46,7 @@ const sendPicker = `
   };
   const __nameOf = (el) => (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || el.innerText || '').trim();
   const __buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
-  const __send = __buttons.filter((el) => __visible(el) && !el.disabled && /^(?:отправить|send|submit)$/i.test(__nameOf(el))).sort((left, right) => __area(right) - __area(left))[0] || null;
+  const __send = __buttons.filter((el) => __visible(el) && !el.disabled && /^(?:отправить|спросить|send|submit|ask)$/i.test(__nameOf(el))).sort((left, right) => __area(right) - __area(left))[0] || null;
 `
 
 // markdownSource is the page-side serializer of one answer block. It mirrors
@@ -403,8 +403,34 @@ const snapshotScript = `(() => {` + markdownSource + `
   const pool = named.length ? named : inputs;
   pool.sort((left, right) => area(right) - area(left));
   const input = pool[0] || null;
-  const send = buttons.filter((el) => visible(el) && !el.disabled && /^(?:отправить|send|submit)$/i.test(nameOf(el))).sort((left, right) => area(right) - area(left))[0] || null;
+  const send = buttons.filter((el) => visible(el) && !el.disabled && /^(?:отправить|спросить|send|submit|ask)$/i.test(nameOf(el))).sort((left, right) => area(right) - area(left))[0] || null;
   const generating = buttons.some((el) => visible(el) && /остановить|stop generating|stop response|прекратить/i.test(nameOf(el)));
+  // The composer is the closest ancestor of the input that holds its Send
+  // button. Anything wider also holds the sidebar of earlier threads, whose
+  // buttons carry the very same file names and were counted as attachments.
+  // Use the button we already selected as visible: the first matching button in
+  // document order can belong to an old turn and never be inside the composer.
+  const sendAnchor = send || buttons.find((el) => visible(el) && /^(?:отправить|спросить|send|submit|ask)$/i.test(nameOf(el)));
+  let composer = input;
+  if (sendAnchor) {
+    while (composer && !composer.contains(sendAnchor)) composer = composer.parentElement;
+  }
+  const shown = (el) => {
+    if (!el) return false;
+    const s = getComputedStyle(el);
+    return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
+  };
+  const chipName = /\.(?:json|md|txt|csv|log|png|jpe?g|gif|webp|pdf|docx?|xlsx?)$/i;
+  const chipNodes = composer
+    ? Array.from(composer.querySelectorAll('*')).filter((el) => shown(el) && chipName.test((el.innerText || '').trim()))
+    : [];
+  // A rendered chip has several wrappers with the same text; its tooltip leaf
+  // itself may have a zero-sized box. Counting only innermost shown nodes gives
+  // one chip per file whatever markup Google uses for the wrapper.
+  const chips = chipNodes.filter((el) => !chipNodes.some((other) => other !== el && el.contains(other))).length;
+  const uploading = composer
+    ? Array.from(composer.querySelectorAll('[role="progressbar"], [aria-busy="true"]')).some(visible)
+    : false;
   const signIn = buttons.some((el) => visible(el) && /^(?:войти|sign in)$/i.test(nameOf(el)))
     || /(?:вы не вошли в аккаунт|you(?:'re| are) not signed in|sign in to continue)/i.test(text);
   const heads = Array.from(document.querySelectorAll('h3[data-ignore-copy]'));
@@ -413,13 +439,35 @@ const snapshotScript = `(() => {` + markdownSource + `
   let answer = '';
   let markdown = '';
   let complete = false;
+  let settled = false;
+  // Google prints the answer's action bar ("Скопировать текст", "Хороший
+  // ответ") and the "Попробовать без персонализации" footer only once the
+  // answer is whole. data-complete is no longer set on the block, so this is
+  // the signal the page actually carries for a finished answer.
+  const settledName = /^(?:скопировать текст|copy text|попробовать без персонализации|try without personalization)/i;
   if (head) {
     heading = (head.innerText || head.textContent || '').trim();
-    const root = head.parentElement;
+    // Google sometimes keeps every block of the whole dialogue under one
+    // parent. Taking that parent serialized the entire conversation as the
+    // answer, so the root is narrowed to the block that holds this answer only.
+    const holdsOtherAnswers = (el) => Boolean(el)
+      && Array.from(el.querySelectorAll('h3[data-ignore-copy]')).some((other) => other !== head);
+    let root = head.parentElement;
+    const answerBlock = typeof head.closest === 'function' ? head.closest('[data-subtree="aimc"]') : null;
+    if (holdsOtherAnswers(root) && answerBlock && answerBlock.contains(head) && !holdsOtherAnswers(answerBlock)) {
+      root = answerBlock;
+    }
     complete = head.getAttribute('data-complete') === 'true'
       && !!root && root.getAttribute('data-complete') === 'true';
+    const block = answerBlock;
+    const scope = block || root;
+    if (scope) {
+      settled = Array.from(scope.querySelectorAll('button, [role="button"]')).some((el) =>
+        visible(el) && Boolean(head.compareDocumentPosition(el) & 4) && settledName.test(nameOf(el).trim()));
+    }
     if (root) {
       answer = Array.from(root.querySelectorAll('[data-subtree="aimfl"]'))
+        .filter((el) => Boolean(head.compareDocumentPosition(el) & 4))
         .map((el) => (el.innerText || el.textContent || '').trim())
         .filter(Boolean)
         .join('\n');
@@ -427,7 +475,6 @@ const snapshotScript = `(() => {` + markdownSource + `
       // text instead of inside it. Widening the root up to the answer block
       // keeps such a block from disappearing without touching the normal case.
       let used = root;
-      const block = typeof head.closest === 'function' ? head.closest('[data-subtree="aimc"]') : null;
       if (block) {
         const stray = Array.from(block.querySelectorAll('pre')).filter((el) => {
           if (root.contains(el)) return false;
@@ -437,7 +484,7 @@ const snapshotScript = `(() => {` + markdownSource + `
         if (stray.length) {
           let wider = root;
           while (wider && !wider.contains(stray[0])) wider = wider.parentElement;
-          if (wider) used = wider;
+          if (wider && !holdsOtherAnswers(wider)) used = wider;
         }
       }
       try {
@@ -456,14 +503,33 @@ const snapshotScript = `(() => {` + markdownSource + `
     answer: answer,
     markdown: markdown,
     complete: complete,
+    settled: settled,
     inputFound: !!input,
     inputTag: input ? input.tagName.toLowerCase() : '',
     inputValue: input ? String(input.value !== undefined ? input.value : (input.innerText || '')) : '',
     sendFound: !!send,
     sendDisabled: send ? !!send.disabled : false,
     generating: generating,
+    chips: chips,
+    uploading: uploading,
     signIn: signIn
   };
+})()`
+
+// threadScript serializes every answer block of the open thread: the heading
+// names the question Google recorded, the markdown is the answer body. A
+// reopened Coddy chat is restored from this list.
+const threadScript = `(() => {` + markdownSource + `
+  const heads = Array.from(document.querySelectorAll('h3[data-ignore-copy]'));
+  return heads.map((head) => {
+    const root = head.parentElement;
+    let markdown = '';
+    try { markdown = root ? gooddyMarkdownOf(root) : ''; } catch (error) { markdown = ''; }
+    return {
+      heading: (head.innerText || head.textContent || '').trim(),
+      markdown: markdown
+    };
+  });
 })()`
 
 const focusScript = `(() => {` + inputPicker + `

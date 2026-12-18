@@ -68,8 +68,18 @@ func main() {
 // runACP serves the provider over stdin/stdout, the way Coddy starts it. JSON
 // and only JSON goes to stdout; diagnostics stay on stderr.
 func runACP() {
-	factory := agent.NewLiveFactory(chrome.Port(), aimode.DefaultConfig())
-	instance := agent.New(agent.DefaultConfig(), factory)
+	browserConfig := aimode.DefaultConfig()
+	agentConfig := agent.DefaultConfig()
+	// GOODDY_DEBUG sends the wait diagnostics to stderr, the one channel the
+	// protocol never reads: "answer ready: settled=… unchanged=… chars=…" is
+	// what tells an early finish from a real one.
+	if debugLogEnabled() {
+		logf := func(line string) { fmt.Fprintln(os.Stderr, "gooddy:", line) }
+		browserConfig.Log = logf
+		agentConfig.Log = logf
+	}
+	factory := agent.NewLiveFactory(chrome.Port(), browserConfig)
+	instance := agent.New(agentConfig, factory)
 	endpoint, summaries := startSummarizer(factory)
 	peer := acp.NewPeer(os.Stdin, os.Stdout, instance.Handler())
 	instance.SetPeer(peer)
@@ -98,6 +108,15 @@ func runACP() {
 	if runErr != nil {
 		fmt.Fprintln(os.Stderr, "gooddy:", runErr)
 	}
+}
+
+// debugLogEnabled reports GOODDY_DEBUG: true unless it is unset or plainly off.
+func debugLogEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("GOODDY_DEBUG"))) {
+	case "", "0", "false", "no", "off":
+		return false
+	}
+	return true
 }
 
 func runExtract(args []string) {

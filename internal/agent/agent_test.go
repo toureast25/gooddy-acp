@@ -29,6 +29,8 @@ type fakeDriver struct {
 	blocked     chan struct{}
 	finished    chan struct{}
 	promptErr   error
+	submitFails int
+	resets      int
 	url         string
 }
 
@@ -41,6 +43,12 @@ func (d *fakeDriver) Prompt(ctx context.Context, prompt string, attachments []ai
 	}
 	if d.promptErr != nil {
 		return aimode.Result{}, d.promptErr
+	}
+	if d.submitFails > 0 {
+		d.submitFails--
+		return aimode.Result{}, errors.New("Google did not accept the programmatic submission: " +
+			"the composer kept the query and its Send button stayed disabled (send button present). " +
+			"Inspect the shared tab before retrying")
 	}
 	for _, chunk := range d.onChunk {
 		onChunk(chunk)
@@ -60,6 +68,11 @@ func (d *fakeDriver) Close() error {
 	d.closeMu.Lock()
 	defer d.closeMu.Unlock()
 	d.closed = true
+	return nil
+}
+
+func (d *fakeDriver) Reset() error {
+	d.resets++
 	return nil
 }
 

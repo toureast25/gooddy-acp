@@ -97,6 +97,18 @@ func (d *liveDriver) ResumeThread(threadURL, marker string) (bool, error) {
 	return d.browser.ResumeThread(threadURL, marker)
 }
 
+// ReadThread reopens the saved thread in this tab and returns every turn of it.
+func (d *liveDriver) ReadThread(threadURL string) ([]aimode.ThreadTurn, error) {
+	restored, err := d.browser.ResumeThread(threadURL, "")
+	if err != nil {
+		return nil, err
+	}
+	if !restored {
+		return nil, fmt.Errorf("Google no longer has this dialogue: %s", threadURL)
+	}
+	return d.browser.ReadThread()
+}
+
 // OpenDialogue opens a thread address in a visible window of the gooddy Chrome
 // profile: the thread tokens belong to that profile, so any other browser would
 // start a new conversation instead of reopening this one. The returned bool
@@ -107,10 +119,19 @@ func (f *LiveFactory) OpenDialogue(ctx context.Context, threadURL string) (bool,
 	}
 	// A headless browser cannot show a window, so the profile is reopened
 	// visibly. The Google sign-in lives in the profile directory and survives
-	// that restart.
+	// that restart. The setting is restored at the end: left behind, it turned
+	// every later launch of this process into a visible window.
+	previousHeadless, hadHeadless := os.LookupEnv("GOODDY_HEADLESS")
 	if err := os.Setenv("GOODDY_HEADLESS", "false"); err != nil {
 		return false, err
 	}
+	defer func() {
+		if hadHeadless {
+			_ = os.Setenv("GOODDY_HEADLESS", previousHeadless)
+			return
+		}
+		_ = os.Unsetenv("GOODDY_HEADLESS")
+	}()
 	client, err := f.browser()
 	if err != nil {
 		return false, err

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,62 @@ import (
 	"gooddy-acp/internal/prompts"
 	"gooddy-acp/internal/tools"
 )
+
+// The first repeat keeps the files: the composer, not the payload, was the
+// problem, and a dropped image makes Google answer about a picture it cannot
+// see.
+func TestSubmissionRetryKeepsTheAttachments(t *testing.T) {
+	driver := &fakeDriver{
+		answers:     []string{"answer with the image"},
+		onChunk:     []string{"answer with the image"},
+		submitFails: 1,
+	}
+	agent, _ := newAgent(t, &fakeFactory{driver: driver})
+	id := newSession(t, agent)
+	image := base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\n\x00\x00"))
+
+	if _, err := agent.Request(context.Background(), "session/prompt", map[string]any{
+		"sessionId": id,
+		"prompt": []any{
+			map[string]any{"type": "text", "text": "что на скриншоте"},
+			map[string]any{"type": "image", "data": image, "mimeType": "image/png"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(driver.attachments) != 2 {
+		t.Fatalf("attempts = %d, want 2", len(driver.attachments))
+	}
+	first := driver.attachments[0]
+	imageKept := false
+	for _, attachment := range first {
+		if strings.HasSuffix(attachment.Name, ".png") {
+			imageKept = true
+		}
+	}
+	if !imageKept {
+		t.Fatalf("the first attempt carried no image: %v", names(first))
+	}
+	for attempt, attachments := range driver.attachments {
+		if len(attachments) != len(first) {
+			t.Fatalf("attempt %d carried %d attachments, want %d", attempt, len(attachments), len(first))
+		}
+		for index, attachment := range attachments {
+			if attachment.Name != first[index].Name || len(attachment.Data) != len(first[index].Data) {
+				t.Fatalf("attempt %d lost %q: %v", attempt, first[index].Name, names(attachments))
+			}
+		}
+	}
+}
+
+// names is the attachment list as it reads in a failure message.
+func names(attachments []aimode.Attachment) []string {
+	out := make([]string, 0, len(attachments))
+	for _, attachment := range attachments {
+		out = append(out, attachment.Name)
+	}
+	return out
+}
 
 func TestPromptExecutesAToolAndFeedsResultsBack(t *testing.T) {
 	cwd := t.TempDir()
@@ -117,6 +174,90 @@ func TestRefusedToolRoundIsRetriedWithoutAttachments(t *testing.T) {
 	}
 	if strings.Contains(text.String(), "не удается дать ответ") {
 		t.Fatalf("the refused round leaked into the dialogue: %q", text.String())
+	}
+}
+
+// A composer that keeps the query never starts a turn, and only a fresh page
+// clears that state. The round is repeated once there, so the person gets an
+// answer instead of an error and a stuck tab.
+func TestSubmissionFailureIsRetriedInAFreshPage(t *testing.T) {
+	driver := &fakeDriver{
+		answers:     []string{"answer from the fresh page"},
+		onChunk:     []string{"answer from the fresh page"},
+		submitFails: 1,
+	}
+	agent, capture := newAgent(t, &fakeFactory{driver: driver})
+	id := newSession(t, agent)
+
+	result, err := agent.Request(context.Background(), "session/prompt", map[string]any{
+		"sessionId": id,
+		"prompt":    []any{map[string]any{"type": "text", "text": "hello"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jsonx.String(jsonx.Field(result, "stopReason")) != "end_turn" {
+		t.Fatalf("result = %v", result)
+	}
+	if len(driver.prompts) != 2 {
+		t.Fatalf("prompts = %d, want 2: %v", len(driver.prompts), driver.prompts)
+	}
+	if driver.resets != 1 {
+		t.Fatalf("resets = %d, want 1", driver.resets)
+	}
+	var text strings.Builder
+	for _, notification := range capture.notifications(t) {
+		update, _ := jsonx.Object(jsonx.Field(notification, "params"))
+		body, _ := jsonx.Object(update["update"])
+		if jsonx.String(body["sessionUpdate"]) != "agent_message_chunk" {
+			continue
+		}
+		content, _ := jsonx.Object(body["content"])
+		text.WriteString(jsonx.String(content["text"]))
+	}
+	if strings.Count(text.String(), "answer from the fresh page") != 1 {
+		t.Fatalf("the retried answer was not streamed once: %q", text.String())
+	}
+	if strings.Contains(text.String(), "did not accept") {
+		t.Fatalf("the submission failure leaked into the chat: %q", text.String())
+	}
+}
+
+// The retry is bounded: a composer that stays stuck must not cost the turn more
+// than two extra rounds, and the reason still reaches the chat as text.
+func TestSubmissionFailureGivesUpAfterTwoRetries(t *testing.T) {
+	driver := &fakeDriver{submitFails: 5}
+	agent, capture := newAgent(t, &fakeFactory{driver: driver})
+	id := newSession(t, agent)
+
+	result, err := agent.Request(context.Background(), "session/prompt", map[string]any{
+		"sessionId": id,
+		"prompt":    []any{map[string]any{"type": "text", "text": "hello"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jsonx.String(jsonx.Field(result, "stopReason")) != "end_turn" {
+		t.Fatalf("result = %v", result)
+	}
+	if len(driver.prompts) != 3 {
+		t.Fatalf("prompts = %d, want 3: %v", len(driver.prompts), driver.prompts)
+	}
+	if driver.resets != 2 {
+		t.Fatalf("resets = %d, want 2", driver.resets)
+	}
+	var text strings.Builder
+	for _, notification := range capture.notifications(t) {
+		update, _ := jsonx.Object(jsonx.Field(notification, "params"))
+		body, _ := jsonx.Object(update["update"])
+		if jsonx.String(body["sessionUpdate"]) != "agent_message_chunk" {
+			continue
+		}
+		content, _ := jsonx.Object(body["content"])
+		text.WriteString(jsonx.String(content["text"]))
+	}
+	if !strings.Contains(text.String(), "did not accept the programmatic submission") {
+		t.Fatalf("the failure was not reported: %q", text.String())
 	}
 }
 

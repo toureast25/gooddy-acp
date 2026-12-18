@@ -259,8 +259,22 @@ func (s *Summarizer) attempt(ctx context.Context, prompt string, attachments []a
 	}
 	result, err := driver.Prompt(ctx, prompt, attachments, nil)
 	if err != nil {
-		s.dropDriver()
-		return "", err
+		// A composer that kept the query is cleared by a fresh page: retry once
+		// there with the same attachments, since the document is the payload the
+		// summary cannot be written without.
+		if agent.SubmissionFailed(err) && ctx.Err() == nil {
+			if resetter, ok := driver.(interface{ Reset() error }); ok {
+				if resetErr := resetter.Reset(); resetErr == nil {
+					if retry, retryErr := driver.Prompt(ctx, prompt, attachments, nil); retryErr == nil {
+						result, err = retry, nil
+					}
+				}
+			}
+		}
+		if err != nil {
+			s.dropDriver()
+			return "", err
+		}
 	}
 	if phrase, refused := extract.Refusal(result.Answer, extract.DefaultSelectors()); refused {
 		return "", fmt.Errorf("Google declined the summarization: %s", phrase)

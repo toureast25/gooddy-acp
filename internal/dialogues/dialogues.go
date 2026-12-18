@@ -251,6 +251,31 @@ func normalizeTitle(value string) string {
 	return strings.Join(strings.Fields(strings.ToLower(value)), " ")
 }
 
+// FindByChatStart returns the newest binding of the chat with this first
+// message. A Coddy chat reopened from history arrives as a fresh ACP session
+// with no binding of its own; the first message is what ties it back to the
+// Google thread it was talking to.
+func FindByChatStart(file, cwd, firstMessage string) (Entry, bool) {
+	wanted := normalizeTitle(firstMessage)
+	if wanted == "" {
+		return Entry{}, false
+	}
+	workspace := normalizeDir(cwd)
+	for _, entry := range List(file) {
+		if workspace != "" && normalizeDir(entry.Cwd) != workspace {
+			continue
+		}
+		start := entry.ChatStart
+		if strings.TrimSpace(start) == "" {
+			start = entry.Title
+		}
+		if normalizeTitle(start) == wanted {
+			return entry, true
+		}
+	}
+	return Entry{}, false
+}
+
 // List returns every binding, newest first.
 func List(file string) []Entry {
 	sessions := read(file)
