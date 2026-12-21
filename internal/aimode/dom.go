@@ -161,7 +161,10 @@ const markdownSource = `function gooddyMarkdownOf(root) {
         }
         const className = String(el.getAttribute('class') || '');
         const codeLike = /(?:^|[-_])(?:code|codeblock|highlight|syntax)(?:[-_]|$)/i.test(className);
-        const preformatted = whiteSpaceOf(el) === 'pre';
+        // Google draws the second half of a long listing in a container that
+        // keeps its line breaks with white-space instead of a <pre>. Recognising
+        // only "pre" collapsed that half into one line.
+        const preformatted = /^(?:pre|pre-wrap|break-spaces)$/.test(whiteSpaceOf(el));
         if (!codeLike && !preformatted) return null;
         const pre = el.querySelector ? el.querySelector('pre') : null;
         if (pre) return { text: textOf(pre), lang: languageOf(el) || languageOf(pre) };
@@ -293,10 +296,23 @@ const markdownSource = `function gooddyMarkdownOf(root) {
         return inner;
     };
 
+    // Google prints its code panel note as a block of its own under every
+    // listing. It is page chrome: left in the answer it landed between the two
+    // halves of one block and split it in two.
+    const captionOf = (el) => {
+        if (!el || el.nodeType !== 1) return false;
+        const text = String(el.innerText || el.textContent || '').trim().toLowerCase().replace(/\.$/, '');
+        return text === 'используйте код с осторожностью' || text === 'use code with caution';
+    };
+
     const renderChildren = (el, depth) => {
         const parts = [];
         let inline = '';
         let previous = null;
+        // A container that keeps its line breaks with white-space (pre-wrap,
+        // break-spaces) must not have its text node collapsed: newlines and
+        // indentation are the code itself.
+        const preformatted = /^(?:pre|pre-wrap|break-spaces)$/.test(whiteSpaceOf(el));
         const flush = () => {
             const text = inline.replace(/[ \t]+\n/g, '\n').replace(/^\n+|\n+$/g, '');
             if (text.trim()) parts.push(text);
@@ -304,11 +320,13 @@ const markdownSource = `function gooddyMarkdownOf(root) {
         };
         for (const child of kidsOf(el)) {
             if (child.nodeType === 3) {
-                inline += String(child.nodeValue || '').replace(/[ \t\r\n\u00a0]+/g, ' ');
+                inline += preformatted
+                    ? String(child.nodeValue || '').replace(/\u00a0/g, ' ')
+                    : String(child.nodeValue || '').replace(/[ \t\r\n\u00a0]+/g, ' ');
                 continue;
             }
             if (child.nodeType !== 1) continue;
-            if (SKIP[child.tagName] || hidden(child)) continue;
+            if (SKIP[child.tagName] || hidden(child) || captionOf(child)) continue;
             if (isBlock(child) && child.tagName !== 'IMG') {
                 flush();
                 // The language label is a block of its own before the code, so it
@@ -365,6 +383,54 @@ const markdownSource = `function gooddyMarkdownOf(root) {
     return attachLanguageLabels(renderChildren(root, 0).replace(/\n{3,}/g, '\n\n').trim());
 }`
 
+// imagesSource walks the answer block for pictures Google generated. The Go
+// provider had no counterpart of gooddyImagesOf from src/page-markdown.js, so a
+// drawn picture was lost while the text still mentioned it.
+const imagesSource = `function gooddyImagesOf(root) {
+    const MAX_IMAGES = 4;
+    const MAX_BASE64 = 12 * 1024 * 1024;
+    const out = [];
+    const seen = {};
+    if (!root) return out;
+    const collectCanvas = () => {
+        for (const el of root.querySelectorAll('canvas')) {
+            if (out.length >= MAX_IMAGES) break;
+            if (el.hidden || el.getAttribute('aria-hidden') === 'true') continue;
+            const width = Number(el.width || 0);
+            const height = Number(el.height || 0);
+            if (width && height && (width <= 40 || height <= 40 || width > 4096 || height > 4096)) continue;
+            let encoded = '';
+            try { encoded = String(el.toDataURL('image/png')); } catch (error) { continue; }
+            const match = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(encoded);
+            if (!match || seen[match[1]] || match[1].length > MAX_BASE64) continue;
+            seen[match[1]] = true;
+            out.push({ mimeType: 'image/png', data: match[1], alt: String(el.getAttribute('aria-label') || '').slice(0, 200), width: width, height: height });
+        }
+    };
+    for (const el of root.querySelectorAll('img')) {
+        if (out.length >= MAX_IMAGES) break;
+        if (el.hidden || el.getAttribute('aria-hidden') === 'true') continue;
+        const src = String(el.currentSrc || el.src || '');
+        const match = /^data:(image\/(?:png|jpeg|jpg|gif|webp));base64,([A-Za-z0-9+/=]+)$/i.exec(src);
+        if (!match) continue;
+        const data = match[2];
+        if (!data || data.length > MAX_BASE64 || seen[data]) continue;
+        const width = Number(el.naturalWidth || el.width || 0);
+        const height = Number(el.naturalHeight || el.height || 0);
+        if (width && height && width <= 40 && height <= 40) continue;
+        seen[data] = true;
+        out.push({
+            mimeType: match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase(),
+            data: data,
+            alt: String(el.alt || '').slice(0, 200),
+            width: width,
+            height: height
+        });
+    }
+    if (!out.length) collectCanvas();
+    return out;
+}`
+
 // answerRootPicker resolves the heading of the latest answer, the container it
 // sits in and the answer block around it. The snapshot and the inspection
 // scripts share it so a diagnostic report describes the nodes the provider
@@ -376,7 +442,7 @@ const answerRootPicker = `
   const __aimc = __head && typeof __head.closest === 'function' ? __head.closest('[data-subtree="aimc"]') : null;
 `
 
-const snapshotScript = `(() => {` + markdownSource + `
+const snapshotScript = `(() => {` + markdownSource + imagesSource + `
   const visible = (el) => {
     if (!el) return false;
     const rect = el.getBoundingClientRect();
@@ -438,6 +504,8 @@ const snapshotScript = `(() => {` + markdownSource + `
   let heading = '';
   let answer = '';
   let markdown = '';
+  let scriptError = '';
+  let images = [];
   let complete = false;
   let settled = false;
   // Google prints the answer's action bar ("Скопировать текст", "Хороший
@@ -491,6 +559,12 @@ const snapshotScript = `(() => {` + markdownSource + `
         markdown = gooddyMarkdownOf(used);
       } catch (error) {
         markdown = '';
+        scriptError = String(error);
+      }
+      try {
+        images = gooddyImagesOf(used);
+      } catch (error) {
+        images = [];
       }
     }
   }
@@ -502,6 +576,8 @@ const snapshotScript = `(() => {` + markdownSource + `
     heading: heading,
     answer: answer,
     markdown: markdown,
+    scriptError: scriptError,
+    aiImages: images,
     complete: complete,
     settled: settled,
     inputFound: !!input,

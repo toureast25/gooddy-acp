@@ -136,8 +136,21 @@ func Refusal(answerText string, selectors Selectors) (string, bool) {
 }
 
 // Complete reports whether the answer block is finished, by the footer Google
-// appends to a ready answer.
+// appends to a ready answer. It searches only after the last response heading
+// so that a finished footer from a previous turn in the same thread does not
+// falsely mark the current answer as complete.
 func Complete(pageText string, selectors Selectors) bool {
+	lines := strings.Split(strings.ReplaceAll(pageText, "\r", ""), "\n")
+	lastHeading := -1
+	for i, line := range lines {
+		if selectors.HeadingPattern.MatchString(headingLine(line)) {
+			lastHeading = i
+		}
+	}
+	if lastHeading >= 0 {
+		textAfter := strings.Join(lines[lastHeading:], "\n")
+		return selectors.FinalPattern.MatchString(textAfter)
+	}
 	return selectors.FinalPattern.MatchString(pageText)
 }
 

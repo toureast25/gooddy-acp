@@ -63,8 +63,8 @@ func Apply(turns []map[string]any, settings Settings, promptSet prompts.Set) Res
 func summarize(turns []map[string]any, promptSet prompts.Set) string {
 	lines := make([]string, 0, len(turns)*2)
 	for _, turn := range turns {
-		lines = append(lines, "user: "+truncate(fmt.Sprint(turn["user"]), 400))
-		lines = append(lines, "assistant: "+truncate(fmt.Sprint(turn["assistant"]), 400))
+		lines = append(lines, "user: "+digest(fmt.Sprint(turn["user"]), userDigestLimit))
+		lines = append(lines, "assistant: "+digest(fmt.Sprint(turn["assistant"]), answerDigestLimit))
 	}
 	parts := make([]string, 0, 3)
 	for _, template := range []string{"compactionSeed", "compactionInstruction"} {
@@ -74,6 +74,26 @@ func summarize(turns []map[string]any, promptSet prompts.Set) string {
 	}
 	parts = append(parts, strings.Join(lines, "\n"))
 	return strings.TrimSpace(strings.Join(parts, "\n\n"))
+}
+
+// Digest limits for the folded turns. The old flat cut kept 400 characters of
+// every message, so a decision taken at the end of an answer was lost and the
+// model got a row of halves instead of an agreement.
+const (
+	userDigestLimit   = 800
+	answerDigestLimit = 1600
+)
+
+// digest keeps the beginning and the end of a long text. A decision taken at the
+// end of an answer matters as much as the question that started the turn.
+func digest(value string, limit int) string {
+	collapsed := strings.Join(strings.Fields(value), " ")
+	if len(collapsed) <= limit {
+		return collapsed
+	}
+	head := limit * 2 / 3
+	tail := limit - head
+	return collapsed[:head] + " … " + collapsed[len(collapsed)-tail:]
 }
 
 // Prompt is the instruction that turns the current AI Mode dialogue into a

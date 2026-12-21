@@ -8,6 +8,8 @@ package agent
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -25,6 +27,7 @@ import (
 	"gooddy-acp/internal/dialogues"
 	"gooddy-acp/internal/extract"
 	"gooddy-acp/internal/jsonx"
+	"gooddy-acp/internal/ledger"
 	"gooddy-acp/internal/modes"
 	"gooddy-acp/internal/prompts"
 	"gooddy-acp/internal/tools"
@@ -171,7 +174,11 @@ type session struct {
 	modeMCP        modes.MCP
 	appliedContext map[string]string
 	threadURL      string
-	pendingResume  string
+	// linkedURL is the thread address already shown in this chat: the link
+	// carries every token of the dialogue and runs to two kilobytes, so it goes
+	// out once per thread instead of after every message.
+	linkedURL    string
+	pendingResume string
 	resumeMarker   string
 	// chatStart is the first user message of the Coddy chat. It travels across
 	// a compaction handoff, where the ACP session and the turn change while the
@@ -259,7 +266,11 @@ func (a *Agent) Request(ctx context.Context, method string, params any) (any, er
 				"loadSession":         true,
 				"sessionCapabilities": map[string]any{"close": map[string]any{}},
 				"promptCapabilities":  map[string]any{"image": true, "audio": false, "embeddedContext": true},
-				"mcpCapabilities":     map[string]any{"http": true, "sse": false},
+				// No mcpCapabilities: the provider answers with its own toolset
+				// (read, write, grep, run_command) and never calls an MCP tool.
+				// Declaring MCP made Coddy put every MCP tool definition into the
+				// context — 9 thousand tokens on a simple question, for tools the
+				// provider then refused as unavailable.
 			},
 			"agentInfo": map[string]any{
 				"name":    agentName,
@@ -749,6 +760,104 @@ func dialogueLinkText(promptSet prompts.Set, url string) string {
 	return prompts.Render(template, map[string]any{"url": url})
 }
 
+// deliverAnswerImages saves the pictures Google drew for the answer next to the
+// provider data and appends a Markdown link to them. Coddy drops image content
+// blocks and refuses data: images, so a file link is the only way the picture
+// reaches the chat; the Node provider served them over loopback, which the Go
+// side has no server for.
+func (a *Agent) deliverAnswerImages(images []aimode.AnswerImage, emit func(string)) {
+	if len(images) == 0 || strings.TrimSpace(a.config.Home) == "" {
+		return
+	}
+	directory := filepath.Join(a.config.Home, "gooddy", "images")
+	if err := os.MkdirAll(directory, 0o755); err != nil {
+		return
+	}
+	for _, image := range images {
+		data, err := base64.StdEncoding.DecodeString(image.Data)
+		if err != nil || len(data) == 0 {
+			continue
+		}
+		sum := sha256.Sum256(data)
+		name := hex.EncodeToString(sum[:]) + imageExtension(image.MimeType)
+		path := filepath.Join(directory, name)
+		if _, statErr := os.Stat(path); statErr != nil {
+			if writeErr := os.WriteFile(path, data, 0o600); writeErr != nil {
+				continue
+			}
+		}
+		alt := strings.TrimSpace(image.Alt)
+		if alt == "" {
+			alt = "Изображение от Google AI Mode"
+		}
+		emit("\n\n![" + alt + "](" + path + ")")
+	}
+}
+
+func imageExtension(mimeType string) string {
+	switch strings.ToLower(mimeType) {
+	case "image/png":
+		return ".png"
+	case "image/jpeg", "image/jpg":
+		return ".jpg"
+	case "image/gif":
+		return ".gif"
+	case "image/webp":
+		return ".webp"
+	}
+	return ".png"
+}
+
+// recordLedger keeps the sent message and its answer in the message ledger, so
+// an answer that never reached Coddy can be recovered instead of asked again.
+// The Go provider skipped the ledger entirely, which left the file untouched
+// since the last Node run.
+func (a *Agent) recordLedger(s *session, text string, answer aimode.Result, round int) {
+	path := ledger.Path(a.config.Home)
+	if strings.TrimSpace(path) == "" || a.config.Home == "" {
+		return
+	}
+	s.mu.Lock()
+	turnIndex := len(s.history)
+	s.mu.Unlock()
+	entry := ledger.Entry{
+		Key:         ledger.Key(text, turnIndex, round),
+		SessionID:   s.id,
+		TurnIndex:   turnIndex,
+		Round:       round,
+		Text:        text,
+		Status:      "answered",
+		Answer:      answer.Answer,
+		DialogueURL: answer.URL,
+		SentAt:      time.Now().UTC().Format(time.RFC3339),
+		AnsweredAt:  time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := ledger.Append(path, entry); err != nil && a.config.Log != nil {
+		a.config.Log("ledger append failed: " + err.Error())
+	}
+}
+
+// dialogueLinkFor emits the link to the Google dialogue once per thread: the
+// address carries every token of the conversation and runs to two kilobytes, so
+// repeating it after every message filled the chat context with nothing but
+// URLs. A new thread gets its own link.
+func (a *Agent) dialogueLinkFor(s *session, promptSet prompts.Set, url string) string {
+	trimmed := strings.TrimSpace(url)
+	if trimmed == "" {
+		return ""
+	}
+	s.mu.Lock()
+	already := s.linkedURL == trimmed
+	if !already {
+		s.linkedURL = trimmed
+	}
+	s.mu.Unlock()
+	if already {
+		return ""
+	}
+	return dialogueLinkText(promptSet, trimmed)
+}
+
 func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error) {
 	if s == nil {
 		return nil, acp.Errorf(-32002, "Unknown session")
@@ -888,17 +997,22 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 	s.mu.Unlock()
 
 	var pending []tools.CallResult
+	// roundAnswers holds what the model wrote in the earlier rounds of this turn.
+	// Every round starts on a clean page, so without them the model does not see
+	// the code it produced a moment ago and answers "the code from my previous
+	// message lost its closing tags".
+	roundAnswers := make([]string, 0, 2)
+	emit := func(value string) {
+		if value == "" {
+			return
+		}
+		a.update(s.id, map[string]any{
+			"sessionUpdate": "agent_message_chunk",
+			"content":       map[string]any{"type": "text", "text": value},
+		})
+	}
 	for round := 0; round < a.config.MaxToolRounds; round++ {
 		filter := &tools.ToolBlockFilter{}
-		emit := func(value string) {
-			if value == "" {
-				return
-			}
-			a.update(s.id, map[string]any{
-				"sessionUpdate": "agent_message_chunk",
-				"content":       map[string]any{"type": "text", "text": value},
-			})
-		}
 		roundAttachments := make([]aimode.Attachment, 0, len(attachments)+len(pack.attachments)+1)
 		if round == 0 {
 			roundAttachments = append(roundAttachments, attachments...)
@@ -938,8 +1052,11 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 			if over {
 				roundAttachments = append(roundAttachments, requestFile(text))
 			}
-			roundAttachments = append(roundAttachments, requestAttachment(
-				buildRequestDocument(promptSet, toolList, text, s.cwd, len(roundAttachments) > 0, pending, compacted)))
+			document := buildRequestDocument(promptSet, toolList, text, s.cwd, len(roundAttachments) > 0, pending, compacted)
+			if len(roundAnswers) > 0 {
+				document["earlier_rounds"] = roundDigest(roundAnswers)
+			}
+			roundAttachments = append(roundAttachments, requestAttachment(document))
 			// The whole task travels in the request document on every round, so
 			// a long request is referenced by the same pointer instead of being
 			// pasted into the input field again.
@@ -1043,7 +1160,8 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 			}
 			emit("\n\n" + refusalText(phrase, streamedAny))
 			a.rememberThread(s, answer.URL)
-			emit(dialogueLinkText(promptSet, answer.URL))
+			a.deliverAnswerImages(answer.Images, emit)
+			emit(a.dialogueLinkFor(s, promptSet, answer.URL))
 			return map[string]any{"stopReason": "end_turn"}, nil
 		}
 		if round > 0 {
@@ -1075,19 +1193,38 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 			continue
 		}
 		if len(calls) == 0 {
+			// A call written in a shape the protocol does not read is a
+			// protocol failure: returning it would show the person a raw JSON
+			// object as the answer.
+			if tools.LooksLikeCall(answer.Answer) {
+				pending = []tools.CallResult{{
+					Call:    tools.Call{ID: "gooddy-tools"},
+					Text:    "Error: invalid tool protocol: a tool call must be one JSON object inside a ```gooddy-tools block. Repeat the same call in that block.",
+					IsError: true,
+				}}
+				continue
+			}
 			if strings.TrimSpace(answer.Answer) != "" {
 				s.mu.Lock()
 				s.history = append(s.history, map[string]any{"user": text, "assistant": answer.Answer})
 				s.mu.Unlock()
+				a.recordLedger(s, text, answer, round)
+			} else {
+				// An empty answer used to end the turn in silence: the chat got
+				// only the link and the person had no idea what happened.
+				emit("\n\nGoogle AI Mode вернул пустой ответ. Повторите запрос: провайдер откроет свежую вкладку.")
 			}
 			a.rememberThread(s, answer.URL)
-			emit(dialogueLinkText(promptSet, answer.URL))
+			emit(a.dialogueLinkFor(s, promptSet, answer.URL))
 			return map[string]any{"stopReason": "end_turn"}, nil
 		}
 		if !a.anyCallAllowed(s, toolList, calls) {
+			emit("\n\nИнструмент недоступен в текущем режиме gooddy (" + s.mode + "): " +
+				strings.Join(callNames(calls), ", ") + ". Переключите режим или попросите без этого инструмента.")
 			return map[string]any{"stopReason": "agent_refused"}, nil
 		}
 		results := make([]tools.CallResult, 0, len(calls))
+		roundAnswers = append(roundAnswers, answer.Answer)
 		for _, call := range calls {
 			results = append(results, a.executeCall(runCtx, s, toolList, call))
 		}
@@ -1096,7 +1233,19 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 		}
 		pending = results
 	}
+	emit("\n\nНе удалось завершить задачу за " + strconv.Itoa(a.config.MaxToolRounds) +
+		" раунда: модель так и не дала финальный ответ. Уточните запрос или повторите его.")
 	return map[string]any{"stopReason": "max_turns"}, nil
+}
+
+// callNames lists the tools a refused round asked for, so the message says what
+// the mode did not allow instead of ending the turn in silence.
+func callNames(calls []tools.Call) []string {
+	names := make([]string, 0, len(calls))
+	for _, call := range calls {
+		names = append(names, call.ID)
+	}
+	return names
 }
 
 func filterTools(available []*tools.Tool, patterns []string) []*tools.Tool {
@@ -1291,7 +1440,9 @@ func (a *Agent) runCompactCommand(ctx context.Context, s *session) (any, error) 
 	s.mu.Unlock()
 	a.rememberThread(s, answer.URL)
 	announce(handoffNotice)
-	announce(dialogueLinkText(promptSet, answer.URL))
+	if link := a.dialogueLinkFor(s, promptSet, answer.URL); link != "" {
+		announce(link)
+	}
 	return map[string]any{"stopReason": "end_turn"}, nil
 }
 

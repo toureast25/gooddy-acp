@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -139,11 +140,26 @@ type Snapshot struct {
 	Generating   bool
 	Chips        int
 	Uploading    bool
+	// ScriptError carries an exception of the page serializer: an empty markdown
+	// looks exactly like "Google said nothing", and the difference matters.
+	ScriptError string
+	// Images are the pictures Google drew for the answer.
+	Images []AnswerImage
 	// Settled marks a finished answer: Google shows its action bar and the
 	// "Попробовать без персонализации" footer in the answer block only once the
 	// text is whole. data-complete is no longer set by the page.
 	Settled      bool
 	SignIn       bool
+}
+
+// AnswerImage is a picture Google drew for the answer, taken from the page as
+// a base64 data URI.
+type AnswerImage struct {
+	MimeType string
+	Data     string
+	Alt      string
+	Width    int
+	Height   int
 }
 
 // Result is a finished answer.
@@ -152,6 +168,7 @@ type Result struct {
 	Strategy string
 	Complete bool
 	URL      string
+	Images   []AnswerImage
 }
 
 // Browser is one attached AI Mode tab.
@@ -256,8 +273,39 @@ func (b *Browser) Snapshot() (Snapshot, error) {
 		Settled:      jsonx.Bool(object["settled"]),
 		Chips:        int(jsonx.Int(object["chips"])),
 		Uploading:    jsonx.Bool(object["uploading"]),
+		ScriptError:  jsonx.String(object["scriptError"]),
 		SignIn:       jsonx.Bool(object["signIn"]),
+		Images:       answerImages(object["aiImages"]),
 	}, nil
+}
+
+// answerImages reads the pictures the page reported, skipping entries without
+// bytes: a picture without its base64 is not a picture.
+func answerImages(value any) []AnswerImage {
+	list, ok := value.([]any)
+	if !ok {
+		return nil
+	}
+	images := make([]AnswerImage, 0, len(list))
+	for _, item := range list {
+		object, err := jsonx.Object(item)
+		if err != nil {
+			continue
+		}
+		data := jsonx.String(object["data"])
+		mimeType := jsonx.String(object["mimeType"])
+		if data == "" || mimeType == "" {
+			continue
+		}
+		images = append(images, AnswerImage{
+			MimeType: mimeType,
+			Data:     data,
+			Alt:      jsonx.String(object["alt"]),
+			Width:    int(jsonx.Int(object["width"])),
+			Height:   int(jsonx.Int(object["height"])),
+		})
+	}
+	return images
 }
 
 // ResumeThread opens a saved thread address and reports whether the
@@ -499,8 +547,11 @@ func preview(value string, limit int) string {
 // finished one (Settled); the stop button is not visible in this layout at all,
 // so silence is the last resort and counts only when the text looks whole.
 func answerDone(footer bool, snapshot Snapshot, answer string, stable int, unchanged, window time.Duration) bool {
-	if footer || ((snapshot.Complete || snapshot.Settled) && stable >= 1) {
+	if footer {
 		return true
+	}
+	if (snapshot.Complete || snapshot.Settled) && stable >= 1 {
+		return wholeAnswer(answer)
 	}
 	if snapshot.Generating || stable < 2 || unchanged < window {
 		return false
@@ -510,25 +561,43 @@ func answerDone(footer bool, snapshot Snapshot, answer string, stable int, uncha
 	return wholeAnswer(answer)
 }
 
-// wholeAnswer reports whether the text could be a whole answer: no code block
-// left open, no line that plainly continues.
+// wholeAnswer reports whether the text could be a whole answer: every fence
+// closed, brackets and quotes balanced, no block left open that plainly
+// continues. A cut inside a code block ends on "const pts = [" just as often as
+// on a colon, so the trailing-character table alone is not enough.
 func wholeAnswer(answer string) bool {
 	trimmed := strings.TrimSpace(answer)
 	if trimmed == "" {
 		return false
 	}
-	if strings.Count(trimmed, "```")%2 != 0 {
+	fences := scanFences(trimmed)
+	if fences.open {
 		return false
+	}
+	// A tool call or JSON payload is whole only when it parses: Google streams
+	// the object and its braces close long before the last key arrives.
+	for _, block := range fences.blocks {
+		if toolCallText(block) && !parsesAsJSON(block) {
+			return false
+		}
+	}
+	if oddBackticks(fences.outside) {
+		return false
+	}
+	body := stripInlineCode(fences.outside)
+	for _, pair := range bracketPairs {
+		if strings.Count(body, pair[0]) > strings.Count(body, pair[1]) {
+			return false
+		}
 	}
 	last := trimmed
 	if index := strings.LastIndex(trimmed, "\n"); index >= 0 {
 		last = strings.TrimSpace(trimmed[index+1:])
 	}
-	unfinished := []string{":", ",", "(", "—", "-", "*", "«"}
 	if strings.HasPrefix(last, "#") {
 		return false
 	}
-	for _, tail := range unfinished {
+	for _, tail := range unfinishedTails {
 		if strings.HasSuffix(last, tail) {
 			return false
 		}
@@ -536,14 +605,170 @@ func wholeAnswer(answer string) bool {
 	return true
 }
 
+var (
+	unfinishedTails = []string{":", ",", "(", "[", "{", "<", "=", "=>", "&&", "||", "—", "-", "*", "«", "\\"}
+	bracketPairs    = [][2]string{{"(", ")"}, {"[", "]"}, {"{", "}"}}
+)
+
+// fenceScan separates the fenced code blocks of an answer from the text around
+// them and reports a block that was opened but never closed.
+type fenceScan struct {
+	blocks  []string
+	outside string
+	open    bool
+}
+
+func scanFences(text string) fenceScan {
+	lines := strings.Split(strings.ReplaceAll(text, "\r", ""), "\n")
+	var result fenceScan
+	var outside, body strings.Builder
+	marker := ""
+	for _, line := range lines {
+		if marker == "" {
+			if found := fenceMarker(line); found != "" {
+				marker = found
+				body.Reset()
+				continue
+			}
+			outside.WriteString(line)
+			outside.WriteByte('\n')
+			continue
+		}
+		if closesFence(line, marker) {
+			result.blocks = append(result.blocks, body.String())
+			marker = ""
+			continue
+		}
+		body.WriteString(line)
+		body.WriteByte('\n')
+	}
+	if marker != "" {
+		result.open = true
+	}
+	result.outside = outside.String()
+	return result
+}
+
+// fenceMarker returns the opening marker of a fence line ("```" or "~~~"), or an
+// empty string for ordinary prose. An opening fence may carry an info string.
+func fenceMarker(line string) string {
+	trimmed := strings.TrimLeft(line, " ")
+	if len(line)-len(trimmed) > 3 {
+		return ""
+	}
+	for _, char := range []byte{'`', '~'} {
+		count := 0
+		for count < len(trimmed) && trimmed[count] == char {
+			count++
+		}
+		if count < 3 {
+			continue
+		}
+		// "```code```" on one line is inline code, not a fence.
+		if char == '`' && strings.ContainsRune(trimmed[count:], '`') {
+			return ""
+		}
+		return strings.Repeat(string(char), count)
+	}
+	return ""
+}
+
+// closesFence reports whether the line closes an open fence: at least as many
+// markers, and nothing but whitespace after them.
+func closesFence(line, marker string) bool {
+	trimmed := strings.TrimLeft(line, " ")
+	if len(line)-len(trimmed) > 3 || !strings.HasPrefix(trimmed, marker) {
+		return false
+	}
+	return strings.TrimSpace(trimmed[len(marker):]) == ""
+}
+
+// toolCallText reports whether a fenced block looks like a tool call the
+// provider has to parse rather than code the person asked for.
+func toolCallText(block string) bool {
+	trimmed := strings.TrimSpace(block)
+	if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
+		return false
+	}
+	return strings.Contains(trimmed, `"tool"`) || strings.Contains(trimmed, `"arguments"`) || strings.Contains(trimmed, `"name"`)
+}
+
+func parsesAsJSON(text string) bool {
+	_, err := jsonx.Parse([]byte(text))
+	return err == nil
+}
+
+func oddBackticks(text string) bool {
+	return strings.Count(text, "`")%2 != 0
+}
+
+// stripInlineCode removes inline code spans so brackets quoted in prose do not
+// count towards the balance of the answer.
+func stripInlineCode(text string) string {
+	parts := strings.Split(text, "`")
+	if len(parts) < 3 {
+		return text
+	}
+	var builder strings.Builder
+	for index, part := range parts {
+		if index%2 == 0 {
+			builder.WriteString(part)
+		}
+	}
+	return builder.String()
+}
+
+// stableMarkdownPrefix keeps only whole blocks of a growing answer: an inline
+// run can change from "word" to "**word**" when it closes, and a code fence can
+// gain its language label, so the unfinished tail is held back until the answer
+// is complete. It mirrors stableMarkdownPrefix from src/google-ai-mode.js.
+func stableMarkdownPrefix(markdown string) string {
+	lines := strings.Split(markdown, "\n")
+	fence := false
+	offset := 0
+	cut := 0
+	for index, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "```") {
+			fence = !fence
+		}
+		offset += len(line) + 1
+		if !fence && strings.TrimSpace(line) == "" && index+1 < len(lines) {
+			cut = offset
+		}
+	}
+	if cut > 0 && cut <= len(markdown) {
+		return markdown[:cut]
+	}
+	return ""
+}
+
+// dumpAnswer saves an answer that does not look whole next to the debug log.
+// Without it the only evidence of a cut answer is the chat itself, and "Google
+// said so" cannot be told from "the provider cut it".
+func (b *Browser) dumpAnswer(answer string) {
+	if b.config.Log == nil {
+		return
+	}
+	path := filepath.Join(os.TempDir(), "gooddy-last-answer-"+time.Now().Format("20060102-150405")+".md")
+	if err := os.WriteFile(path, []byte(answer), 0o600); err != nil {
+		b.config.Log("answer dump failed: " + err.Error())
+		return
+	}
+	b.config.Log("answer dump: " + path)
+}
+
 // logAnswerWait records why the wait loop took the answer as finished: the
-// numbers tell an early finish from a real one in the debug log.
+// numbers tell an early finish from a real one in the debug log. Without them a
+// short answer and a cut answer look exactly the same in the chat.
 func (b *Browser) logAnswerWait(snapshot Snapshot, answer string, stable int, unchanged time.Duration, footer bool) {
 	if b.config.Log == nil {
 		return
 	}
-	b.config.Log(fmt.Sprintf("answer ready: settled=%t footer=%t generating=%t stable=%d unchanged=%s chars=%d",
-		snapshot.Settled, footer, snapshot.Generating, stable, unchanged.Round(time.Millisecond), len(answer)))
+	fences := scanFences(strings.TrimSpace(answer))
+	b.config.Log(fmt.Sprintf("answer ready: settled=%t complete=%t footer=%t generating=%t stable=%d unchanged=%s chars=%d blocks=%d open_fence=%t whole=%t heading=%q script_error=%q strategy=%s",
+		snapshot.Settled, snapshot.Complete, footer, snapshot.Generating, stable,
+		unchanged.Round(time.Millisecond), len(answer), len(fences.blocks), fences.open,
+		wholeAnswer(answer), snapshot.Heading, snapshot.ScriptError, b.strategyOf(snapshot)))
 }
 
 func (b *Browser) focusInput() error {
@@ -904,13 +1129,21 @@ func (b *Browser) submit(ctx context.Context, prompt string, onChunk func(string
 		// block, and that quiet once ended the answer on its first paragraph.
 		finished := extract.Complete(snapshot.Text, b.config.Selectors)
 		done := answerDone(finished, snapshot, answer, stable, time.Since(stableSince), b.config.SettleWindow)
-		if onChunk != nil && strings.HasPrefix(answer, streamed) && len(answer) > len(streamed) {
-			onChunk(answer[len(streamed):])
-			streamed = answer
+		// While Google writes, only whole blocks are streamed: an inline run can
+		// change from "word" to "**word**" when it closes, and a code fence can
+		// gain its language label, which would break the growing-prefix contract.
+		// The unfinished tail is held back and goes out with the final flush.
+		emitted := stableMarkdownPrefix(answer)
+		if onChunk != nil && strings.HasPrefix(emitted, streamed) && len(emitted) > len(streamed) {
+			onChunk(emitted[len(streamed):])
+			streamed = emitted
 		}
 		if done {
 			b.logAnswerWait(snapshot, answer, stable, time.Since(stableSince), finished)
-			if onChunk != nil && len(answer) > len(streamed) {
+			if !wholeAnswer(answer) {
+				b.dumpAnswer(answer)
+			}
+			if onChunk != nil && strings.HasPrefix(answer, streamed) && len(answer) > len(streamed) {
 				onChunk(answer[len(streamed):])
 			}
 			// Only an address carrying a thread token reopens this dialogue:
@@ -923,7 +1156,7 @@ func (b *Browser) submit(ctx context.Context, prompt string, onChunk func(string
 			} else if link := b.ConversationLink(); IsThreadURL(link) {
 				url = link
 			}
-			return Result{Answer: answer, Strategy: b.strategyOf(snapshot), Complete: true, URL: url}, nil
+			return Result{Answer: answer, Strategy: b.strategyOf(snapshot), Complete: true, URL: url, Images: snapshot.Images}, nil
 		}
 	}
 	return Result{}, fmt.Errorf("Google AI Mode did not finish within %s (url=%s, input=%t, generating=%t, strategy=%s)",

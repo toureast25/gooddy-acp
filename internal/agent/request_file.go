@@ -34,6 +34,20 @@ const pointerPromptInline = "Запрос длиннее лимита ввода
 const inlineOverflowNote = "\n\n[…текст запроса обрезан по лимиту Google AI Mode %d символов; " +
 	"продолжение потеряно — попросите пользователя приложить запрос файлом.]"
 
+// roundDigest keeps what the model wrote in the earlier rounds of this turn so
+// the next round, which starts on a clean page, still sees its own code and
+// decisions.
+func roundDigest(answers []string) []any {
+	digest := make([]any, 0, len(answers))
+	for index, answer := range answers {
+		digest = append(digest, map[string]any{
+			"round":  index + 1,
+			"answer": cutRunes(strings.TrimSpace(answer), 12000),
+		})
+	}
+	return digest
+}
+
 // requestFile carries the whole request as a readable Markdown attachment.
 func requestFile(text string) aimode.Attachment {
 	return aimode.Attachment{Name: requestFileName, Data: []byte(text)}

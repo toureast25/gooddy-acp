@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"gooddy-acp/internal/jsonx"
@@ -69,6 +70,68 @@ var (
 	renderedFooter = regexp.MustCompile(`(?i)(?:^|\r?\n)[ \t]*(?:Используйте код с осторожностью|Use code with caution)\.?[ \t]*(?:\r?\n|$)`)
 )
 
+// toolFence is the fence label the provider teaches the model.
+const toolFence = "gooddy-tools"
+
+// fencedBlock is one fenced block of an answer: the label after the fence and
+// the lines inside it.
+type fencedBlock struct {
+	label string
+	body  string
+}
+
+// splitFences reads the fenced blocks of an answer by lines. A closing fence is
+// a line of markers on its own: a ``` inside a string value (a code listing in
+// a tool call) used to cut the block there and leave half an object.
+func splitFences(text string) []fencedBlock {
+	lines := strings.Split(strings.ReplaceAll(text, "\r", ""), "\n")
+	blocks := make([]fencedBlock, 0, 1)
+	marker := ""
+	label := ""
+	var body strings.Builder
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if marker == "" {
+			if open := fenceMarkerOf(line); open != "" {
+				marker = open
+				label = strings.TrimSpace(strings.TrimPrefix(trimmed, open))
+				body.Reset()
+			}
+			continue
+		}
+		if trimmed == marker || (strings.HasPrefix(trimmed, marker) && strings.TrimSpace(strings.TrimPrefix(trimmed, marker)) == "") {
+			blocks = append(blocks, fencedBlock{label: label, body: body.String()})
+			marker = ""
+			continue
+		}
+		body.WriteString(line)
+		body.WriteByte('\n')
+	}
+	return blocks
+}
+
+// fenceMarkerOf returns the marker of a fence line, or "" for ordinary prose.
+func fenceMarkerOf(line string) string {
+	trimmed := strings.TrimLeft(line, " ")
+	if len(line)-len(trimmed) > 3 {
+		return ""
+	}
+	for _, char := range []byte{'`', '~'} {
+		count := 0
+		for count < len(trimmed) && trimmed[count] == char {
+			count++
+		}
+		if count < 3 {
+			continue
+		}
+		if char == '`' && strings.ContainsRune(trimmed[count:], '`') {
+			return ""
+		}
+		return strings.Repeat(string(char), count)
+	}
+	return ""
+}
+
 // renderedSource returns the JSON that follows a bare `gooddy-tools` line and
 // ends at Google's "Use code with caution" note. Go's regexp has no
 // lookahead, so the two delimiters are found separately.
@@ -84,24 +147,102 @@ func renderedSource(text string) string {
 	return body
 }
 
-// ParseCalls finds every gooddy-tools block in an answer. Google sometimes
-// renders the fence as plain text, so a bare `gooddy-tools` line followed by
-// JSON is accepted as well.
-func ParseCalls(text string) ([]Call, error) {
+// looksLikeCall reports whether a block of text is a tool call written in the
+// shape a model knows: an object with a tool name and arguments, or any block
+// the model labelled as the provider's own tool fence.
+func looksLikeCall(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if open := fenceMarkerOf(firstLine(trimmed)); open != "" {
+		label := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(firstLine(trimmed), open)))
+		if strings.HasPrefix(label, toolFence) {
+			return true
+		}
+		trimmed = strings.TrimSpace(withoutFenceLines(trimmed, open))
+	}
+	if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
+		return false
+	}
+	hasName := strings.Contains(trimmed, `"tool"`) || strings.Contains(trimmed, `"name"`)
+	return hasName && strings.Contains(trimmed, `"arguments"`)
+}
+
+// withoutFenceLines drops the opening line and the closing fence of a block.
+func withoutFenceLines(text, marker string) string {
+	lines := strings.Split(strings.ReplaceAll(text, "\r", ""), "\n")
+	if len(lines) > 0 {
+		lines = lines[1:]
+	}
+	for index := len(lines) - 1; index >= 0; index-- {
+		trimmed := strings.TrimSpace(lines[index])
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, marker) && strings.TrimSpace(strings.TrimPrefix(trimmed, marker)) == "" {
+			lines = lines[:index]
+		}
+		break
+	}
+	return strings.Join(lines, "\n")
+}
+
+// callSources collects the payloads that may hold a tool call. Google renders
+// the call as a ```gooddy-tools block on a good day and as a plain ```json
+// block on a bad one; both are read, and the label only decides whether the
+// content has to look like a call to be taken as one.
+func callSources(text string) []string {
 	sources := make([]string, 0, 1)
-	for _, match := range fencedCall.FindAllStringSubmatch(text, -1) {
-		sources = append(sources, match[1])
+	for _, block := range splitFences(text) {
+		label := strings.ToLower(strings.TrimSpace(block.label))
+		switch {
+		case label == toolFence || strings.HasPrefix(label, toolFence):
+			sources = append(sources, block.body)
+		case label == "" || label == "json" || label == "jsonc":
+			if looksLikeCall(block.body) {
+				sources = append(sources, block.body)
+			}
+		}
 	}
 	if len(sources) == 0 {
-		if source := renderedSource(text); source != "" {
+		if source := renderedSource(text); source != "" && looksLikeCall(source) {
 			sources = append(sources, source)
 		}
 	}
+	return sources
+}
+
+// LooksLikeCall reports whether an answer carries a tool call in a fence shape
+// ParseCalls did not accept. Such a text is a protocol failure, not the answer:
+// shown to the person it looks like the model answered with a raw JSON object.
+func LooksLikeCall(text string) bool {
+	for _, block := range splitFences(text) {
+		label := strings.ToLower(strings.TrimSpace(block.label))
+		if label == toolFence || strings.HasPrefix(label, toolFence) {
+			return true
+		}
+		if looksLikeCall(block.body) {
+			return true
+		}
+	}
+	return looksLikeCall(text)
+}
+
+// ParseCalls finds every tool call block in an answer. Google sometimes renders
+// the fence as plain text and sometimes as a ```json block, so both are
+// accepted. A payload that does not parse is repaired once before the call is
+// refused: Google writes a long HTML string without escaping its quotes, and a
+// second round trip usually produces the same block again.
+func ParseCalls(text string) ([]Call, error) {
+	sources := callSources(text)
 	calls := make([]Call, 0, len(sources))
 	for _, source := range sources {
 		payload, err := jsonx.Parse([]byte(source))
 		if err != nil {
-			return nil, errors.New("Google AI Mode returned an invalid gooddy-tools JSON block")
+			repaired, repairErr := jsonx.Parse([]byte(repairCallJSON(source)))
+			if repairErr != nil {
+				return nil, fmt.Errorf("Google AI Mode returned an invalid %s JSON block (%s): %w",
+					toolFence, snippet(source, err), err)
+			}
+			payload = repaired
 		}
 		items, ok := payload.([]any)
 		if !ok {
@@ -131,6 +272,81 @@ func ParseCalls(text string) ([]Call, error) {
 		}
 	}
 	return calls, nil
+}
+
+// snippet quotes the text around a parse position, so the log says which key
+// the model got wrong.
+func snippet(text string, err error) string {
+	position := len(text) / 2
+	if index := strings.LastIndex(err.Error(), "at byte "); index >= 0 {
+		if value, convErr := strconv.Atoi(strings.TrimSpace(err.Error()[index+len("at byte "):])); convErr == nil {
+			position = value
+		}
+	}
+	start := position - 40
+	if start < 0 {
+		start = 0
+	}
+	end := position + 40
+	if end > len(text) {
+		end = len(text)
+	}
+	return fmt.Sprintf("near %q", strings.TrimSpace(text[start:end]))
+}
+
+// repairCallJSON escapes the quotes Google leaves raw inside a string value and
+// turns raw line breaks into \n. A code block with HTML inside a JSON string
+// arrives without those backslashes, and the object then stops parsing at the
+// first inner quote.
+func repairCallJSON(text string) string {
+	var out strings.Builder
+	out.Grow(len(text) + 16)
+	inString := false
+	for index := 0; index < len(text); index++ {
+		char := text[index]
+		switch {
+		case char == '\\' && inString && index+1 < len(text):
+			out.WriteByte(char)
+			index++
+			out.WriteByte(text[index])
+		case char == '"':
+			if !inString {
+				inString = true
+				out.WriteByte(char)
+				continue
+			}
+			if closesJSONString(text, index) {
+				inString = false
+				out.WriteByte(char)
+				continue
+			}
+			out.WriteString(`\"`)
+		case inString && char == '\n':
+			out.WriteString(`\n`)
+		case inString && char == '\t':
+			out.WriteString(`\t`)
+		case inString && char == '\r':
+			continue
+		default:
+			out.WriteByte(char)
+		}
+	}
+	return out.String()
+}
+
+// closesJSONString reports whether the quote at index ends the string value:
+// after it only whitespace may stand before a structural character.
+func closesJSONString(text string, index int) bool {
+	for position := index + 1; position < len(text); position++ {
+		switch text[position] {
+		case ' ', '\t', '\r', '\n':
+			continue
+		case ',', '}', ']', ':', '"':
+			return true
+		}
+		return false
+	}
+	return true
 }
 
 // guidanceOrder keeps the default manifest order stable: prompts are stored in
@@ -535,11 +751,15 @@ func BoolArg(args map[string]any, name string) bool {
 	return jsonx.Bool(args[name])
 }
 
-// ToolBlockFilter hides streaming gooddy-tools blocks from the user, including
-// blocks split across chunks. Ported from src/tools.js.
+// ToolBlockFilter hides streaming tool call blocks from the user, including
+// blocks split across chunks. Ported from src/tools.js, and widened: Google also
+// renders a call as a plain ```json block, and that text used to reach the chat
+// and stay there as the answer.
 type ToolBlockFilter struct {
-	buffer string
-	mode   string
+	buffer      string
+	mode        string
+	block       string
+	blockMarker string
 }
 
 var (
@@ -575,17 +795,44 @@ func (f *ToolBlockFilter) Push(chunk string) string {
 			f.buffer = f.buffer[location[1]:]
 			f.mode = ""
 			continue
+		case "block":
+			// A plain fence is held until its closing line: the block is a tool
+			// call or a listing, and only the finished block says which.
+			end := blockEnd(f.blockMarker, f.buffer)
+			if end < 0 {
+				f.block += f.buffer
+				f.buffer = ""
+				return output.String()
+			}
+			length := lineLength(f.buffer, end)
+			f.block += f.buffer[:end+length]
+			f.buffer = f.buffer[end+length:]
+			if !looksLikeCall(f.block) {
+				output.WriteString(f.block)
+			}
+			f.block = ""
+			f.mode = ""
+			continue
 		}
 		fencedStart := strings.Index(strings.ToLower(f.buffer), "```gooddy-tools")
 		renderedStart := -1
 		if match := renderedPre.FindStringIndex(f.buffer); match != nil {
 			renderedStart = match[0]
 		}
+		blockStart, marker := fenceStartOf(f.buffer)
 		start := -1
-		if fencedStart >= 0 && (renderedStart < 0 || fencedStart < renderedStart) {
-			start = fencedStart
-		} else {
-			start = renderedStart
+		kind := ""
+		for _, candidate := range []struct {
+			index int
+			kind  string
+		}{{fencedStart, "fenced"}, {renderedStart, "rendered"}, {blockStart, "block"}} {
+			if candidate.index < 0 {
+				continue
+			}
+			if start < 0 || candidate.index < start {
+				start = candidate.index
+				kind = candidate.kind
+			}
 		}
 		if start < 0 {
 			safe := len(f.buffer) - 64
@@ -597,11 +844,19 @@ func (f *ToolBlockFilter) Push(chunk string) string {
 			return output.String()
 		}
 		output.WriteString(f.buffer[:start])
-		if start == fencedStart {
+		switch kind {
+		case "fenced":
 			f.buffer = f.buffer[start+len("```gooddy-tools"):]
 			f.mode = "fenced"
 			continue
+		case "block":
+			f.block = ""
+			f.blockMarker = marker
+			f.buffer = f.buffer[start:]
+			f.mode = "block"
+			continue
 		}
+		// The bare gooddy-tools header: the JSON that follows it is not shown.
 		f.buffer = f.buffer[renderedStart:]
 		if match := renderedPre.FindStringIndex(f.buffer); match != nil {
 			f.buffer = f.buffer[match[1]:]
@@ -609,6 +864,52 @@ func (f *ToolBlockFilter) Push(chunk string) string {
 		f.mode = "rendered"
 	}
 	return output.String()
+}
+
+// fenceStartOf returns the index of the first fence opening line in text and the
+// marker it opens with, or -1 when there is none.
+func fenceStartOf(text string) (int, string) {
+	lines := strings.SplitAfter(text, "\n")
+	offset := 0
+	for _, line := range lines {
+		if marker := fenceMarkerOf(strings.TrimRight(line, "\r\n")); marker != "" {
+			return offset, marker
+		}
+		offset += len(line)
+	}
+	return -1, ""
+}
+
+// blockEnd returns the index of the line that closes the held block in buffer,
+// or -1 when the closing fence has not arrived yet.
+func blockEnd(marker, buffer string) int {
+	if marker == "" {
+		return -1
+	}
+	offset := 0
+	for _, line := range strings.SplitAfter(buffer, "\n") {
+		trimmed := strings.TrimSpace(strings.TrimRight(line, "\r\n"))
+		if strings.HasPrefix(trimmed, marker) && strings.TrimSpace(strings.TrimPrefix(trimmed, marker)) == "" {
+			return offset
+		}
+		offset += len(line)
+	}
+	return -1
+}
+
+func firstLine(text string) string {
+	if index := strings.Index(text, "\n"); index >= 0 {
+		return text[:index]
+	}
+	return text
+}
+
+// lineLength returns the length of the line starting at index, newline included.
+func lineLength(buffer string, index int) int {
+	if end := strings.Index(buffer[index:], "\n"); end >= 0 {
+		return end + 1
+	}
+	return len(buffer) - index
 }
 
 // Finish flushes text that is not part of a tool block.

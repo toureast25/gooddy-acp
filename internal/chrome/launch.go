@@ -141,9 +141,13 @@ func LaunchArgs(port int, profile string, headless bool, userAgent string) []str
 		"--disable-renderer-backgrounding",
 	}
 	if headless {
+		// Images stay enabled: a picture Google drew for the answer is read from
+		// the page as a data URI, and a disabled image has no pixels to read.
+		// Video, audio and remote fonts remain blocked, which is where the load
+		// savings come from.
 		args = append(args, "--headless=new", "--window-size=1280,900", "--disable-gpu", "--hide-scrollbars",
 			"--mute-audio", "--disable-blink-features=AutomationControlled",
-			"--blink-settings=imagesEnabled=false", "--disable-remote-fonts",
+			"--disable-remote-fonts",
 			"--disable-extensions", "--disable-sync", "--disable-background-networking",
 			"--disable-default-apps", "--no-pings", "--disable-component-update",
 			"--disable-domain-reliability", "--metrics-recording-only",

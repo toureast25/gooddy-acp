@@ -23,6 +23,17 @@ type Attachment struct {
 var ErrAttachUnavailable = errors.New("Google AI Mode exposes no file attachment channel")
 
 const (
+	// attachmentChipTimeout is how long the composer chip may take to appear
+	// after the input was filled. Google uploads a picture before it shows the
+	// chip, and 4 seconds was too short for a screenshot.
+	attachmentChipTimeout = 8 * time.Second
+	// attachmentMenuAttempts is how many times the attachment menu is reopened
+	// before the Windows file dialog is tried: a menu that opened a moment late
+	// used to cost the whole attachment.
+	attachmentMenuAttempts = 2
+)
+
+const (
 	attachButtonScript = `(() => {
     const el = [...document.querySelectorAll('button,[role="button"]')].find((node) => {
         const name = String(node.getAttribute('aria-label') || node.innerText || '').trim();
@@ -282,6 +293,7 @@ func (b *Browser) uploadOne(ctx context.Context, attachment Attachment) error {
 	}
 	base := b.attachmentChips(name)
 	literal := jsonLiteral(name)
+	b.uploadLog("start %s (%d bytes, chips before: %d)", name, len(attachment.Data), base)
 
 	// The order mirrors the Node provider, the only one that ever got files into
 	// the composer: an input already on the page, then the input the attachment
@@ -290,31 +302,56 @@ func (b *Browser) uploadOne(ctx context.Context, attachment Attachment) error {
 	// turns a file into an attachment when its own upload flow ran.
 	if objectID, err := b.evaluateObject(lastFileInputScript); err == nil && objectID != "" {
 		if err := b.setFiles(path, objectID, 0); err == nil {
-			if err := b.waitForAttachmentWithin(ctx, name, base, 4*time.Second); err == nil {
+			if err := b.waitForAttachmentWithin(ctx, name, base, attachmentChipTimeout); err == nil {
+				b.uploadLog("attached %s through an input already on the page", name)
 				return nil
 			}
 		}
 	}
-	if err := b.fillMenuFileInput(ctx, path, literal); err == nil {
-		if err := b.waitForAttachmentWithin(ctx, name, base, 4*time.Second); err == nil {
-			return nil
+	// The menu path is the one that works on a good day, and on a bad day it
+	// fails on timing: the menu opens a moment late, the chooser event is not
+	// intercepted. One retry on a fresh menu is much cheaper than the fallback.
+	for attempt := 1; attempt <= attachmentMenuAttempts; attempt++ {
+		err := b.fillMenuFileInput(ctx, path, literal)
+		if err == nil {
+			if waitErr := b.waitForAttachmentWithin(ctx, name, base, attachmentChipTimeout); waitErr == nil {
+				b.uploadLog("attached %s through the attachment menu (attempt %d)", name, attempt)
+				return nil
+			} else {
+				b.uploadLog("menu input filled, chip missing (attempt %d): %v", attempt, waitErr)
+			}
+		} else {
+			b.uploadLog("attachment menu failed (attempt %d): %v", attempt, err)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 	}
-	// The Windows file dialog is opt-in. It raises a desktop dialog that needs
-	// the Chrome window in front of everything, and when its helper misses the
-	// dialog, the dialog stays on screen. An upload that simply reports itself
-	// unavailable is better: text attachments then travel inline in the prompt.
-	if b.config.AttachmentUpload != "native" {
-		return fmt.Errorf("%w: Google took no file through the composer input", ErrAttachUnavailable)
-	}
-	// The helper has to watch the desktop before the page raises the dialog, so
-	// it starts first and opens the dialog from its READY line.
+	// The Windows file dialog is the last channel Google accepts for a file its
+	// own input refused — an image in particular. It needs the Chrome window in
+	// front of everything, so it goes last, and the helper closes the dialog on
+	// its way out.
+	b.uploadLog("falling back to the Windows file dialog for %s", name)
 	if err := fillFileDialog(ctx, path, 40*time.Second, func() error {
 		return b.pressAttachmentItem(ctx, literal)
 	}); err != nil {
 		return fmt.Errorf("%w: %s", ErrAttachUnavailable, err.Error())
 	}
-	return b.waitForAttachment(ctx, name, base)
+	if err := b.waitForAttachment(ctx, name, base); err != nil {
+		return err
+	}
+	b.uploadLog("attached %s through the file dialog", name)
+	return nil
+}
+
+// uploadLog writes one upload stage into the provider log, when there is one:
+// a missing chip is invisible otherwise, and the fallback that followed it has
+// nothing to show except an apology in the chat.
+func (b *Browser) uploadLog(format string, args ...any) {
+	if b.config.Log == nil {
+		return
+	}
+	b.config.Log("upload: " + fmt.Sprintf(format, args...))
 }
 
 // fileItemPointScript is the centre of the menu item that raises the dialog,
@@ -452,10 +489,11 @@ func (b *Browser) fillMenuFileInput(ctx context.Context, path, literal string) e
 // the transcript of the turn that sent it, and matching there reported an
 // upload as finished while the composer still had nothing.
 func (b *Browser) waitForAttachment(ctx context.Context, name string, base int) error {
-	// Twenty seconds is enough for a local file: when the chip has not appeared
-	// by then Google never took the file, and waiting longer only delays the
-	// answer the person is waiting for.
-	return b.waitForAttachmentWithin(ctx, name, base, 20*time.Second)
+	// Half a minute is enough for a local file, including a screenshot Google
+	// uploads before it shows the chip. When the chip has not appeared by then
+	// Google never took the file, and waiting longer only delays the answer the
+	// person is waiting for.
+	return b.waitForAttachmentWithin(ctx, name, base, 30*time.Second)
 }
 
 // waitForAttachmentWithin waits a bounded time for the chip of this file.
