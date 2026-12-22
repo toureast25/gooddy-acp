@@ -53,6 +53,35 @@ func requestFile(text string) aimode.Attachment {
 	return aimode.Attachment{Name: requestFileName, Data: []byte(text)}
 }
 
+// resultsFileName is the readable carrier of one round of tool results when they
+// do not fit the AI Mode input field together with the round prompt. Attachments
+// are not counted against GOODDY_GOOGLE_PROMPT_MAX_CHARS, so a long listing of a
+// document travels here untouched.
+const resultsFileName = "coddy-results.md"
+
+// resultsPointer replaces the results in the prompt when they go as a file. Like
+// pointerPrompt it does not name the file: Google gives the model the content of
+// an attachment but not its name.
+const resultsPointer = "Результаты вызова инструментов — в приложенном файле с результатами. " +
+	"Прочитай их полностью и продолжи выполнение: сделай следующий одиночный вызов инструмента " +
+	"блоком gooddy-tools или дай финальный ответ без блока."
+
+// resultsFile carries one round of tool results as a readable attachment: the
+// whole text of every result, without the window the prompt uses.
+func resultsFile(results []tools.CallResult) aimode.Attachment {
+	var builder strings.Builder
+	for _, result := range results {
+		text := result.Text
+		if result.IsError && !strings.HasPrefix(text, "Error:") {
+			text = "Error: " + text
+		}
+		builder.WriteString("## " + result.Call.ID + "\n\n")
+		builder.WriteString(strings.TrimSpace(text))
+		builder.WriteString("\n\n")
+	}
+	return aimode.Attachment{Name: resultsFileName, Data: []byte(builder.String())}
+}
+
 // overPromptLimit reports whether a text does not fit the AI Mode input.
 func overPromptLimit(text string, limit int) bool {
 	return limit > 0 && runeLen(text) > limit

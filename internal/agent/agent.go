@@ -693,21 +693,73 @@ func encodeJSON(value any) string {
 	return string(data)
 }
 
+// windows for the follow-up prompt. The round after a tool call starts in a
+// fresh Google thread, so what reaches the model of a result is only what the
+// prompt carries: a document read cut to 600 characters leaves the model with
+// nothing to rewrite, and it reads the same file again instead.
+const (
+	defaultResultRunes = 600
+	listingResultRunes = 1500
+	// lines of a read: Google sees numbered lines of about this width, so the
+	// window follows the range the model asked for.
+	readLineRunes = 120
+	readMinRunes  = 2000
+	readMaxRunes  = 40000
+)
+
+// resultRunes is the window of one tool result. It follows the call and its
+// arguments: a read of a document is the text the next step has to work with,
+// and the wider the range it asked for, the more of it has to reach it. A
+// listing is a list of hits, everything else stays a status line.
+func resultRunes(call tools.Call) int {
+	switch call.ID {
+	case "read":
+		window := tools.IntArg(call.Arguments, "limit", 300) * readLineRunes
+		switch {
+		case window < readMinRunes:
+			return readMinRunes
+		case window > readMaxRunes:
+			return readMaxRunes
+		}
+		return window
+	case "grep", "glob", "print_tree":
+		return listingResultRunes
+	}
+	return defaultResultRunes
+}
+
 // inlineResults repeats the tool results in the prompt in a short form. A
 // follow-up that only points at a file sometimes stalls Google, so a
-// self-contained prompt keeps the next round independent of attachments.
-func inlineResults(results []tools.CallResult) string {
+// self-contained prompt keeps the next round independent of attachments. The
+// window of each result comes from the call that produced it (resultRunes), and
+// a positive budget caps the whole block.
+func inlineResults(results []tools.CallResult, budget int) string {
 	lines := make([]string, 0, len(results))
+	remaining := budget
 	for _, result := range results {
 		text := result.Text
 		if result.IsError && !strings.HasPrefix(text, "Error:") {
 			text = "Error: " + text
 		}
 		text = strings.Join(strings.Fields(text), " ")
-		if runes := []rune(text); len(runes) > 600 {
-			text = string(runes[:600]) + "…"
+		window := resultRunes(result.Call)
+		if budget > 0 {
+			if remaining <= 0 {
+				lines = append(lines, "- "+result.Call.ID+": …")
+				continue
+			}
+			if window > remaining {
+				window = remaining
+			}
 		}
-		lines = append(lines, "- "+result.Call.ID+": "+text)
+		if runes := []rune(text); len(runes) > window {
+			text = string(runes[:window]) + "…"
+		}
+		line := "- " + result.Call.ID + ": " + text
+		if budget > 0 {
+			remaining -= runeLen(line) + 1
+		}
+		lines = append(lines, line)
 	}
 	return strings.Join(lines, "\n")
 }
@@ -716,7 +768,14 @@ func inlineResults(results []tools.CallResult) string {
 // setup have no {results} placeholder, so the results are appended instead of
 // silently lost.
 func followUpPrompt(promptSet prompts.Set, question string, results []tools.CallResult) string {
-	template, resultsText := promptSet.Text("toolResults"), inlineResults(results)
+	return followUpPromptWithResults(promptSet, question, inlineResults(results, 0))
+}
+
+// followUpPromptWithResults renders the tool-results round with the results text
+// already prepared: the round sends them inline while they fit and points at an
+// attached file when they do not.
+func followUpPromptWithResults(promptSet prompts.Set, question, resultsText string) string {
+	template := promptSet.Text("toolResults")
 	text := prompts.Render(template, map[string]any{
 		"question": question,
 		"results":  resultsText,
@@ -1067,7 +1126,16 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 			if over {
 				question = pointerPrompt
 			}
-			turnPrompt = followUpPrompt(promptSet, question, pending)
+			// Results stay in the prompt while they fit there and travel as a
+			// file when they do not — the same way a long request does. A read of
+			// a document gets a window of its own: the round starts in a fresh
+			// Google thread, so a result cut to a few hundred characters leaves
+			// the model with nothing to rewrite, and it reads the file again.
+			turnPrompt = followUpPromptWithResults(promptSet, question, inlineResults(pending, 0))
+			if limit > 0 && runeLen(turnPrompt) > limit {
+				roundAttachments = append(roundAttachments, resultsFile(pending))
+				turnPrompt = followUpPromptWithResults(promptSet, question, resultsPointer)
+			}
 		}
 
 		streamedAny := false
