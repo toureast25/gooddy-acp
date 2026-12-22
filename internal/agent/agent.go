@@ -150,7 +150,10 @@ func homeDirectory() string {
 		return value
 	}
 	if directory, err := os.UserHomeDir(); err == nil {
-		return directory
+		// The Coddy home is <profile>/.coddy: the process Coddy spawns inherits
+		// CODDY_HOME, and without it the provider resolves the default itself
+		// instead of relying on an absolute path written into config.yaml.
+		return filepath.Join(directory, ".coddy")
 	}
 	return "."
 }

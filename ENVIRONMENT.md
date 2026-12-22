@@ -130,7 +130,9 @@ providers:
       args:
         - "acp"
       env:
-        CODDY_HOME: "C:/Users/8083/.coddy"
+        # CODDY_HOME не задаётся: агент наследует его от Coddy, а без переменной
+        # сам берёт <профиль>/.coddy. Здесь только собственные ручки.
+        GOODDY_MAX_TOOL_ROUNDS: "30"
         GOODDY_CODDY_URL: "http://127.0.0.1:12345"
         GOODDY_TOOLSET: "basic"
         GOODDY_CODDY_SCHEDULER: "false"

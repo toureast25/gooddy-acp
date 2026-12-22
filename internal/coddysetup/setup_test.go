@@ -41,7 +41,6 @@ func TestApplyAddsTheProviderAndTheModel(t *testing.T) {
 		"    type: acp",
 		`      command: "C:/Users/test/gooddy-acp/dist/gooddy.exe"`,
 		"      args:\n        - \"acp\"",
-		`        CODDY_HOME: "C:/Users/test/.coddy"`,
 		"      modes:\n        plan: plan\n        ask: ask",
 		"      permissions: ask",
 		"      process: shared",

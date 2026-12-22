@@ -212,8 +212,10 @@ func renderProvider(options Options) string {
 	for _, argument := range options.Args {
 		builder.WriteString("        - " + quote(argument) + "\n")
 	}
-	builder.WriteString("      env:\n")
-	builder.WriteString("        CODDY_HOME: " + quote(options.CoddyHome) + "\n")
+	// CODDY_HOME is not written here: Coddy passes its environment to the agent
+	// it spawns, and without the variable the agent resolves <profile>/.coddy
+	// itself. An absolute path in config.yaml only broke on another machine and
+	// on a renamed profile. Own knobs go into env when the person needs them.
 	builder.WriteString("      modes:\n")
 	builder.WriteString("        plan: plan\n")
 	builder.WriteString("        ask: ask\n")
