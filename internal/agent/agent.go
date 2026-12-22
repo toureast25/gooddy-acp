@@ -1059,11 +1059,6 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 	s.mu.Unlock()
 
 	var pending []tools.CallResult
-	// allResults keeps every tool call of this turn: the work log in the answer
-	// is built from them, because Coddy passes the provider's tool calls to no
-	// model, and a model switched in after this turn would otherwise see only
-	// the prose.
-	allResults := make([]tools.CallResult, 0, 4)
 	// roundAnswers holds what the model wrote in the earlier rounds of this turn.
 	// Every round starts on a clean page, so without them the model does not see
 	// the code it produced a moment ago and answers "the code from my previous
@@ -1224,7 +1219,6 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 				emit(filter.Finish())
 			}
 			emit("\n\n" + turnFailureText(promptErr))
-			emit(workLogText(allResults))
 			return map[string]any{"stopReason": "end_turn"}, nil
 		}
 		if phrase, refused := extract.Refusal(answer.Answer, extract.DefaultSelectors()); refused {
@@ -1238,7 +1232,6 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 			emit("\n\n" + refusalText(phrase, streamedAny))
 			a.rememberThread(s, answer.URL)
 			a.deliverAnswerImages(answer.Images, emit)
-			emit(workLogText(allResults))
 			emit(a.dialogueLinkFor(s, promptSet, answer.URL))
 			return map[string]any{"stopReason": "end_turn"}, nil
 		}
@@ -1293,8 +1286,6 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 				emit("\n\nGoogle AI Mode вернул пустой ответ. Повторите запрос: провайдер откроет свежую вкладку.")
 			}
 			a.rememberThread(s, answer.URL)
-			a.deliverAnswerImages(answer.Images, emit)
-			emit(workLogText(allResults))
 			emit(a.dialogueLinkFor(s, promptSet, answer.URL))
 			return map[string]any{"stopReason": "end_turn"}, nil
 		}
@@ -1311,12 +1302,10 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 		if runCtx.Err() != nil {
 			return map[string]any{"stopReason": "cancelled"}, nil
 		}
-		allResults = append(allResults, results...)
 		pending = results
 	}
 	emit("\n\nНе удалось завершить задачу за " + strconv.Itoa(a.config.MaxToolRounds) +
 		" раунда: модель так и не дала финальный ответ. Уточните запрос или повторите его.")
-	emit(workLogText(allResults))
 	return map[string]any{"stopReason": "max_turns"}, nil
 }
 
