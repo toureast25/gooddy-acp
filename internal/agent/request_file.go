@@ -56,8 +56,9 @@ func requestFile(text string) aimode.Attachment {
 // resultsFileName is the readable carrier of one round of tool results when they
 // do not fit the AI Mode input field together with the round prompt. Attachments
 // are not counted against GOODDY_GOOGLE_PROMPT_MAX_CHARS, so a long listing of a
-// document travels here untouched.
-const resultsFileName = "coddy-results.md"
+// document travels here untouched. The name is the one a custom prompt template
+// points at ("результаты во вложенном файле gooddy-tool-results").
+const resultsFileName = "gooddy-tool-results.md"
 
 // resultsPointer replaces the results in the prompt when they go as a file. Like
 // pointerPrompt it does not name the file: Google gives the model the content of

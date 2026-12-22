@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -783,10 +784,39 @@ func followUpPromptWithResults(promptSet prompts.Set, question, resultsText stri
 	if !strings.Contains(template, "{question}") {
 		text = "Исходная задача пользователя:\n" + question + "\n\n" + text
 	}
-	if !strings.Contains(template, "{results}") {
+	if !strings.Contains(template, "{results}") && strings.TrimSpace(resultsText) != "" {
 		text += "\n\n" + resultsText
 	}
 	return text
+}
+
+// roundPromptBudget is the longest follow-up prompt this provider sends into the
+// AI Mode input field. Google answered a six-kilobyte one with «Что-то пошло не
+// так. Повторите попытку.» and never wrote an answer, so the results of a round
+// travel as an attached file well before the full prompt limit is reached.
+const roundPromptBudget = 2500
+
+// resultsNeedFile reports whether the results of this round go as an attachment:
+// the prompt would be longer than a follow-up Google answers, or the prompt
+// template points at that file instead of carrying the results itself.
+func resultsNeedFile(promptSet prompts.Set, prompt string, limit int) bool {
+	if !strings.Contains(promptSet.Text("toolResults"), "{results}") {
+		return true
+	}
+	budget := roundPromptBudget
+	if limit > 0 && limit < budget {
+		budget = limit
+	}
+	return runeLen(prompt) > budget
+}
+
+// resultsPromptText replaces the inline results when they go as a file. A
+// template that already points at that file needs no extra words.
+func resultsPromptText(promptSet prompts.Set) string {
+	if !strings.Contains(promptSet.Text("toolResults"), "{results}") {
+		return ""
+	}
+	return resultsPointer
 }
 
 // askSystemText builds the [system] part. Everything the provider knows about
@@ -1064,6 +1094,11 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 	// the code it produced a moment ago and answers "the code from my previous
 	// message lost its closing tags".
 	roundAnswers := make([]string, 0, 2)
+	// resultsAsFile switches the round prompts to an attached results file. It is
+	// set when Google failed on a round prompt that carried the results inline:
+	// the page said «Что-то пошло не так» and never wrote an answer.
+	resultsAsFile := false
+	googleRetries := 0
 	emit := func(value string) {
 		if value == "" {
 			return
@@ -1132,9 +1167,9 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 			// Google thread, so a result cut to a few hundred characters leaves
 			// the model with nothing to rewrite, and it reads the file again.
 			turnPrompt = followUpPromptWithResults(promptSet, question, inlineResults(pending, 0))
-			if limit > 0 && runeLen(turnPrompt) > limit {
+			if resultsAsFile || resultsNeedFile(promptSet, turnPrompt, limit) {
 				roundAttachments = append(roundAttachments, resultsFile(pending))
-				turnPrompt = followUpPromptWithResults(promptSet, question, resultsPointer)
+				turnPrompt = followUpPromptWithResults(promptSet, question, resultsPromptText(promptSet))
 			}
 		}
 
@@ -1211,6 +1246,21 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 		if promptErr != nil {
 			if runCtx.Err() != nil {
 				return map[string]any{"stopReason": "cancelled"}, nil
+			}
+			// AI Mode's own failure notice: the prompt was taken and Google
+			// could not answer it. The page then sits on «Режим ИИ обрабатывает
+			// ваш запрос…» and no answer ever comes, so the round is repeated
+			// once — with the results as an attached file, because a long inline
+			// dump is what broke it.
+			if errors.Is(promptErr, aimode.ErrGoogleError) && googleRetries < 1 && round+1 < a.config.MaxToolRounds {
+				googleRetries++
+				if len(pending) > 0 {
+					resultsAsFile = true
+				}
+				if round == 0 {
+					emit(filter.Finish())
+				}
+				continue
 			}
 			// Same rule as above: a failure in the middle of a turn is part of
 			// the answer, not a failed request. A JSON-RPC error would make

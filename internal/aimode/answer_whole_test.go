@@ -91,6 +91,24 @@ func TestStableMarkdownPrefixHoldsBackTheUnfinishedBlock(t *testing.T) {
 
 // A finished block whose text still reads as cut must not hold the wait until
 // the timeout: Google has already written everything it is going to write.
+// AI Mode's own failure notice means no answer is coming: waiting for one only
+// burns the whole timeout, so the wait loop ends on it at once.
+func TestGoogleFailureNoticeIsRecognised(t *testing.T) {
+	failed := []string{
+		"…Что-то пошло не так. Повторите попытку. Перейти к предыдущему запросу…",
+		"Something went wrong. Please try again.",
+	}
+	for _, text := range failed {
+		if !googleFailed(text) {
+			t.Fatalf("googleFailed(%q) = false", text)
+		}
+	}
+	normal := "Готово. Ошибок нет. Что-то пошло не так пишут только в логах приложения."
+	if googleFailed(normal) {
+		t.Fatalf("googleFailed(%q) = true, want false", normal)
+	}
+}
+
 func TestAnswerDoneTakesASettledAnswerAfterTheWindowEvenIfItReadsCut(t *testing.T) {
 	window := 30 * time.Second
 	cut := "Готово.\n\n```js\nconst pts = ["

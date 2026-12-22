@@ -28,6 +28,10 @@ var (
 	ErrNoInput     = errors.New("Google AI Mode input was not found")
 	ErrNotAiMode   = errors.New("Google opened a regular search page instead of an AI Mode chat; sign in to Google and open the AI Mode page manually")
 	ErrUnavailable = errors.New("Google AI Mode is not available for this browser profile or account; open AI Mode in a signed-in Chrome profile and retry")
+	// ErrGoogleError is AI Mode's own failure notice on the page: the prompt was
+	// taken and Google could not answer it. No answer will ever arrive, so the
+	// wait must end here instead of burning the whole timeout.
+	ErrGoogleError = errors.New("Google AI Mode failed to answer: the page says «Что-то пошло не так. Повторите попытку.»")
 )
 
 // Config holds the parts of the Node provider configuration this layer needs.
@@ -533,6 +537,25 @@ func aiModeUnavailable(text string) bool {
 	return strings.Contains(lower, "режим ии пока недоступен") ||
 		strings.Contains(lower, "ai mode is not available for your device or account") ||
 		strings.Contains(lower, "ai mode isn't available for your device or account")
+}
+
+// googleErrorTexts are the notices AI Mode prints when its own backend failed.
+// The page keeps «Режим ИИ обрабатывает ваш запрос…» on screen and never writes
+// an answer, so waiting for one only burns the whole timeout: a follow-up prompt
+// of six kilobytes ended that way, and the turn hung for four minutes.
+var googleErrorTexts = []string{
+	"что-то пошло не так. повторите попытку",
+	"something went wrong. please try again",
+}
+
+func googleFailed(text string) bool {
+	lower := strings.ToLower(text)
+	for _, phrase := range googleErrorTexts {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 func preview(value string, limit int) string {
@@ -1126,6 +1149,12 @@ func (b *Browser) submit(ctx context.Context, prompt string, onChunk func(string
 		}
 		answer := b.answerOf(snapshot)
 		if answer == "" || answer == baseline {
+			// AI Mode said "something went wrong" and stopped writing: no
+			// answer is coming, so the wait ends here instead of running out the
+			// whole timeout while the page keeps "Режим ИИ обрабатывает…".
+			if googleFailed(snapshot.Text) {
+				return Result{}, ErrGoogleError
+			}
 			continue
 		}
 		if answer == previous {

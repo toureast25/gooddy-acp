@@ -124,3 +124,46 @@ func TestInlineResultsHonoursTheBudget(t *testing.T) {
 		t.Fatalf("budget cut left no mark: %q", rendered)
 	}
 }
+
+// A six-kilobyte follow-up prompt ended with Google's «Что-то пошло не так»: the
+// results of a round go as an attached file well before the whole prompt limit,
+// and a template that promises a file never gets the results dumped inline.
+func TestResultsGoAsAFileWhenTheTemplatePromisesOne(t *testing.T) {
+	custom := prompts.Set{
+		"toolResults": "Результаты выполнения инструментов находятся во вложенном файле gooddy-tool-results. " +
+			"Продолжи выполнение задачи: сделай следующий одиночный вызов инструмента или дай финальный ответ без блока gooddy-tools.",
+	}
+	results := []tools.CallResult{{
+		Call: tools.Call{ID: "read", Arguments: map[string]any{"limit": int64(200)}},
+		Text: strings.Repeat("строка модуля\n", 400),
+	}}
+	inline := followUpPromptWithResults(custom, "задача", inlineResults(results, 0))
+	if !resultsNeedFile(custom, inline, 8192) {
+		t.Fatalf("a template without {results} must send the results as a file")
+	}
+	shipped := followUpPromptWithResults(custom, "задача", resultsPromptText(custom))
+	if shipped != "Исходная задача пользователя:\nзадача\n\n"+custom.Text("toolResults") {
+		t.Fatalf("prompt with a file = %q", shipped)
+	}
+	if strings.Contains(shipped, "строка модуля") {
+		t.Fatalf("the file prompt still carries the results inline: %q", shipped)
+	}
+	if got := len([]rune(shipped)); got > roundPromptBudget {
+		t.Fatalf("prompt = %d characters, want it under %d", got, roundPromptBudget)
+	}
+}
+
+func TestResultsStayInlineWhileThePromptIsShort(t *testing.T) {
+	template := prompts.Set{"toolResults": "Задача: {question}\n\nРезультаты:\n{results}\nПродолжи."}
+	results := []tools.CallResult{{
+		Call: tools.Call{ID: "run_command"},
+		Text: "ok",
+	}}
+	prompt := followUpPromptWithResults(template, "задача", inlineResults(results, 0))
+	if resultsNeedFile(template, prompt, 8192) {
+		t.Fatalf("a short prompt with {results} must stay inline: %q", prompt)
+	}
+	if got := resultsPromptText(template); got != resultsPointer {
+		t.Fatalf("pointer text = %q", got)
+	}
+}
