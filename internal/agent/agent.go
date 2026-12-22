@@ -41,7 +41,7 @@ const (
 	defaultMode       = "agent"
 	promptLimit       = 8192
 	defaultIdle       = 5 * time.Minute
-	defaultToolRounds = 8
+	defaultToolRounds = 30
 	defaultHeartbeat  = 10 * time.Second
 	permissionTimeout = 5 * time.Minute
 	maximumToolOutput = 60000

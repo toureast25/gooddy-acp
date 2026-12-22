@@ -71,7 +71,7 @@
 | `GOODDY_TOOLSET` | `basic` | `basic` | `basic` — `read`, `glob`, `grep`, `print_tree`, `write`, `run_command`, `memory`, `plan`, `question`. `full` — плюс MCP, инструменты сессий Coddy и немедленный `coddy_agent`. Режимы всё равно фильтруют список через `GOODDY_MODES_CONFIG`. |
 | `GOODDY_CODDY_SCHEDULER` | `false` | `false` | Разрешить модели создавать и запускать задания в планировщике Coddy. По умолчанию выключено: задачи идут напрямую, а не через планировщик. |
 | `GOODDY_COMMAND_TIMEOUT_MS` | `120000` | `120000` | Таймаут `run_command` по умолчанию. Сам вызов может задать свой, но не больше 600000. |
-| `GOODDY_MAX_TOOL_ROUNDS` | `8` | `8` | Сколько циклов «модель → инструмент → модель» разрешено на один запрос. |
+| `GOODDY_MAX_TOOL_ROUNDS` | `30` | `30` | Сколько циклов «модель → инструмент → модель» разрешено на один запрос. |
 | `GOODDY_NATIVE_TASK_TIMEOUT_MS` | `600000` (10 мин) | `600000` | Таймаут делегированных задач Coddy (`coddy_agent`, фоновые задачи). |
 | `GOODDY_QUESTION_TIMEOUT_MS` | `300000` (5 мин) | `300000` | Сколько ждать ответа пользователя на инструмент `question`. |
 
