@@ -19,6 +19,7 @@ import (
 	"gooddy-acp/internal/cdp"
 	"gooddy-acp/internal/extract"
 	"gooddy-acp/internal/jsonx"
+	"gooddy-acp/internal/tools"
 )
 
 var (
@@ -550,15 +551,31 @@ func answerDone(footer bool, snapshot Snapshot, answer string, stable int, uncha
 	if footer {
 		return true
 	}
-	if (snapshot.Complete || snapshot.Settled) && stable >= 1 {
-		return wholeAnswer(answer)
+	if snapshot.Complete || snapshot.Settled {
+		if stable < 1 {
+			return false
+		}
+		if wholeAnswer(answer) {
+			return true
+		}
+		// The block is marked finished, yet the text reads as cut. Waiting
+		// longer cannot fix it: Google will not add anything. Give the text one
+		// silence window, then take it as it is — a tool call with an odd-looking
+		// payload once held the wait for the whole four minutes and the turn
+		// failed with a call Google had already written.
+		return unchanged >= window
 	}
 	if snapshot.Generating || stable < 2 || unchanged < window {
 		return false
 	}
 	// Google goes quiet for many seconds while the model writes a long code
 	// block. Taking that quiet for the end of the answer cut it before the code.
-	return wholeAnswer(answer)
+	if wholeAnswer(answer) {
+		return true
+	}
+	// Twice the window without a single new character is not a pause any more:
+	// the answer is over even if the text still looks unfinished to a heuristic.
+	return unchanged >= 2*window
 }
 
 // wholeAnswer reports whether the text could be a whole answer: every fence
@@ -574,10 +591,12 @@ func wholeAnswer(answer string) bool {
 	if fences.open {
 		return false
 	}
-	// A tool call or JSON payload is whole only when it parses: Google streams
-	// the object and its braces close long before the last key arrives.
+	// A tool call or JSON payload is whole only when it parses the way the
+	// parser reads it: Google streams the object and its braces close long before
+	// the last key arrives, while a finished call with an unescaped Windows path
+	// is repaired rather than refused.
 	for _, block := range fences.blocks {
-		if toolCallText(block) && !parsesAsJSON(block) {
+		if toolCallText(block) && !tools.WholeCallJSON(block) {
 			return false
 		}
 	}
@@ -691,11 +710,6 @@ func toolCallText(block string) bool {
 		return false
 	}
 	return strings.Contains(trimmed, `"tool"`) || strings.Contains(trimmed, `"arguments"`) || strings.Contains(trimmed, `"name"`)
-}
-
-func parsesAsJSON(text string) bool {
-	_, err := jsonx.Parse([]byte(text))
-	return err == nil
 }
 
 func oddBackticks(text string) bool {

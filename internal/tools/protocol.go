@@ -185,6 +185,19 @@ func withoutFenceLines(text, marker string) string {
 	return strings.Join(lines, "\n")
 }
 
+// WholeCallJSON reports whether a tool call payload parses, with the same repair
+// ParseCalls applies. The wait loop asks this before taking an answer as whole,
+// and the two must not disagree: a payload the parser would repair kept the wait
+// alive until the timeout, and the tool call Google had already written was
+// never executed.
+func WholeCallJSON(text string) bool {
+	if _, err := jsonx.Parse([]byte(text)); err == nil {
+		return true
+	}
+	_, err := jsonx.Parse([]byte(repairCallJSON(text)))
+	return err == nil
+}
+
 // callSources collects the payloads that may hold a tool call. Google renders
 // the call as a ```gooddy-tools block on a good day and as a plain ```json
 // block on a bad one; both are read, and the label only decides whether the
@@ -294,10 +307,11 @@ func snippet(text string, err error) string {
 	return fmt.Sprintf("near %q", strings.TrimSpace(text[start:end]))
 }
 
-// repairCallJSON escapes the quotes Google leaves raw inside a string value and
-// turns raw line breaks into \n. A code block with HTML inside a JSON string
-// arrives without those backslashes, and the object then stops parsing at the
-// first inner quote.
+// repairCallJSON escapes the quotes Google leaves raw inside a string value,
+// turns raw line breaks into \n and doubles a backslash that starts no valid
+// escape. A code block with HTML inside a JSON string arrives without those
+// backslashes, and a Windows path arrives with them raw: both stop parsing at
+// the first character the strict reader rejects.
 func repairCallJSON(text string) string {
 	var out strings.Builder
 	out.Grow(len(text) + 16)
@@ -305,10 +319,23 @@ func repairCallJSON(text string) string {
 	for index := 0; index < len(text); index++ {
 		char := text[index]
 		switch {
-		case char == '\\' && inString && index+1 < len(text):
-			out.WriteByte(char)
-			index++
-			out.WriteByte(text[index])
+		case char == '\\' && inString:
+			next := byte(0)
+			if index+1 < len(text) {
+				next = text[index+1]
+			}
+			switch {
+			case next == 'u' && index+5 < len(text) && isHexDigits(text[index+2:index+6]):
+				out.WriteString(text[index : index+6])
+				index += 5
+			case strings.IndexByte("\"\\/bfnrt", next) >= 0:
+				out.WriteString(text[index : index+2])
+				index++
+			default:
+				// A raw Windows path: the backslash is a separator here, not an
+				// escape, so it has to be doubled for the reader.
+				out.WriteString(`\\`)
+			}
 		case char == '"':
 			if !inString {
 				inString = true
@@ -332,6 +359,22 @@ func repairCallJSON(text string) string {
 		}
 	}
 	return out.String()
+}
+
+// isHexDigits reports whether the text is a run of the four hex digits a \u
+// escape needs.
+func isHexDigits(text string) bool {
+	if len(text) != 4 {
+		return false
+	}
+	for index := 0; index < len(text); index++ {
+		char := text[index]
+		hex := (char >= '0' && char <= '9') || (char >= 'a' && char <= 'f') || (char >= 'A' && char <= 'F')
+		if !hex {
+			return false
+		}
+	}
+	return true
 }
 
 // closesJSONString reports whether the quote at index ends the string value:
