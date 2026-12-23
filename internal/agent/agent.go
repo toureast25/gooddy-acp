@@ -91,6 +91,11 @@ type Config struct {
 	DialoguesPath  string
 	Toolset        string
 	HistoryMode    string
+	// HandoffNewThread moves a compacted conversation into a new Google dialog.
+	// Off by default: the compacted transcript travels as an attachment and the
+	// existing thread continues, so the dialogue keeps its history on Google's
+	// side instead of starting a bare thread.
+	HandoffNewThread bool
 	// SupersedeWindow bounds how old the binding a compaction replaces may be.
 	SupersedeWindow time.Duration
 	Log            func(string)
@@ -142,6 +147,9 @@ func DefaultConfig() Config {
 	}
 	if value := strings.ToLower(strings.TrimSpace(os.Getenv("GOODDY_COMPACT_ENABLED"))); value != "" {
 		config.CompactEnabled = !(value == "0" || value == "false" || value == "no" || value == "off")
+	}
+	if value := strings.ToLower(strings.TrimSpace(os.Getenv("GOODDY_HANDOFF_NEW_THREAD"))); value != "" {
+		config.HandoffNewThread = !(value == "0" || value == "false" || value == "no" || value == "off")
 	}
 	return config
 }
@@ -998,7 +1006,11 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 	s.cancel = cancel
 	mode := s.mode
 	s.mu.Unlock()
-	if handoff != "" {
+	// The compacted transcript of a Coddy compaction arrives as a plain user
+	// message. A new Google thread is opened only when GOODDY_HANDOFF_NEW_THREAD
+	// asks for it: by default the transcript goes as an attachment and the
+	// existing thread continues, so the dialogue is not left behind.
+	if handoff != "" && a.config.HandoffNewThread {
 		a.beginHandoff(s, handoff)
 		a.update(s.id, map[string]any{
 			"sessionUpdate": "agent_message_chunk",
@@ -1463,6 +1475,10 @@ func (a *Agent) rememberThread(s *session, value string) {
 // Google thread, so a missing history in the old one is not a surprise.
 const handoffNotice = "Контекст сжат; продолжение перенесено в новый диалог Google AI Mode.\n\n"
 
+// handoffNoticeSameThread is the same message with GOODDY_HANDOFF_NEW_THREAD off:
+// the compaction happened inside the dialogue that is already open.
+const handoffNoticeSameThread = "Контекст сжат; продолжение — в текущем диалоге Google AI Mode.\n\n"
+
 // beginHandoff starts the compacted dialogue in a new Google thread. Coddy sends
 // the compacted transcript as the first prompt of a fresh ACP session, so the old
 // thread is not continued; when the same transcript arrives in a session that
@@ -1545,11 +1561,17 @@ func (a *Agent) runCompactCommand(ctx context.Context, s *session) (any, error) 
 	if seed == "" {
 		seed = "Продолжи работу над исходным запросом."
 	}
-	a.beginHandoff(s, "")
-	next, err := a.driverFor(ctx, s)
-	if err != nil {
-		announce(turnFailureText(err))
-		return map[string]any{"stopReason": "end_turn"}, nil
+	// A new Google thread only when GOODDY_HANDOFF_NEW_THREAD asks for it: by
+	// default the compacted context continues the dialogue that is already open.
+	next := driver
+	if a.config.HandoffNewThread {
+		a.beginHandoff(s, "")
+		created, err := a.driverFor(ctx, s)
+		if err != nil {
+			announce(turnFailureText(err))
+			return map[string]any{"stopReason": "end_turn"}, nil
+		}
+		next = created
 	}
 	answer, err := promptWithFreshPage(ctx, next, seed, []aimode.Attachment{handoff})
 	if err != nil {
@@ -1560,7 +1582,11 @@ func (a *Agent) runCompactCommand(ctx context.Context, s *session) (any, error) 
 	s.history = nil
 	s.mu.Unlock()
 	a.rememberThread(s, answer.URL)
-	announce(handoffNotice)
+	if a.config.HandoffNewThread {
+		announce(handoffNotice)
+	} else {
+		announce(handoffNoticeSameThread)
+	}
 	if link := a.dialogueLinkFor(s, promptSet, answer.URL); link != "" {
 		announce(link)
 	}

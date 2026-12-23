@@ -90,6 +90,7 @@ func TestCompactionHandoffContinuesInANewGoogleThread(t *testing.T) {
 	newThread := "https://www.google.com/search?q=new&udm=50&mtid=ccc&mstk=ddd"
 	driver := &fakeDriver{answer: "продолжаю", url: newThread}
 	agent, capture := newAgent(t, &fakeFactory{driver: driver})
+	agent.config.HandoffNewThread = true
 
 	if saved, conflict, err := dialogues.SaveBinding(agent.config.DialoguesPath, dialogues.Entry{
 		SessionID: "sess_old", URL: oldThread, Title: "ghbdtn", Cwd: cwd, ChatStart: "ghbdtn",
@@ -132,6 +133,7 @@ func TestCompactCommandMovesTheDialogueToANewThread(t *testing.T) {
 	}
 	factory := &scriptFactory{driver: driver}
 	agent, capture := newAgent(t, factory)
+	agent.config.HandoffNewThread = true
 	sessionID := newSession(t, agent)
 
 	promptText(t, agent, sessionID, "первый вопрос")
@@ -201,6 +203,7 @@ func TestHandoffInTheSameSessionStartsAFreshThread(t *testing.T) {
 	}
 	factory := &scriptFactory{driver: driver}
 	agent, capture := newAgent(t, factory)
+	agent.config.HandoffNewThread = true
 	sessionID := newSession(t, agent)
 
 	promptText(t, agent, sessionID, "первый вопрос")
@@ -218,5 +221,95 @@ func TestHandoffInTheSameSessionStartsAFreshThread(t *testing.T) {
 	}
 	if text := streamedText(t, capture); !strings.Contains(text, "Контекст сжат") {
 		t.Fatalf("the handoff was not announced: %q", text)
+	}
+}
+
+// GOODDY_HANDOFF_NEW_THREAD is off by default: the compacted transcript travels
+// as an attachment and the dialogue that is already open continues, so nothing
+// is announced about a new thread and the binding stays where it was.
+func TestCompactionHandoffKeepsTheCurrentThreadByDefault(t *testing.T) {
+	thread := "https://www.google.com/search?q=one&udm=50&mtid=aaa&mstk=bbb"
+	driver := &scriptDriver{
+		answers: []string{"первый ответ", "продолжаю"},
+		urls:    []string{thread, thread},
+	}
+	factory := &scriptFactory{driver: driver}
+	agent, capture := newAgent(t, factory)
+	sessionID := newSession(t, agent)
+
+	promptText(t, agent, sessionID, "первый вопрос")
+	promptText(t, agent, sessionID, coddyHistory(messageMarker, "на чем мы остановились?"))
+
+	if factory.driverCount() != 1 {
+		t.Fatalf("a new tab was opened with the handoff off: drivers=%d", factory.driverCount())
+	}
+	if driver.closed {
+		t.Fatal("the tab of the current thread was closed")
+	}
+	if got := driver.promptAt(1); got != "на чем мы остановились?" {
+		t.Fatalf("the real question must be the prompt: %q", got)
+	}
+	if driver.attachmentAt(1, "coddy-conversation.md") == nil {
+		t.Fatalf("the compacted transcript was not attached: %v", attachmentNames(driver.attachments[1]))
+	}
+	entry, ok := dialogues.Load(agent.config.DialoguesPath, sessionID)
+	if !ok || entry.URL != thread {
+		t.Fatalf("the binding did not stay on the current thread: %+v (ok=%t)", entry, ok)
+	}
+	if text := streamedText(t, capture); strings.Contains(text, "перенесено в новый диалог") {
+		t.Fatalf("a new thread was announced with the handoff off: %q", text)
+	}
+}
+
+// The compact command with the handoff off summarizes the dialogue and continues
+// in the thread that is open: one tab, no new binding, the same-thread notice.
+func TestCompactCommandKeepsTheDialogueByDefault(t *testing.T) {
+	thread := "https://www.google.com/search?q=one&udm=50&mtid=aaa&mstk=bbb"
+	driver := &scriptDriver{
+		answers: []string{"первый ответ", "сводка диалога", "продолжаю"},
+		urls:    []string{thread, thread, thread},
+	}
+	factory := &scriptFactory{driver: driver}
+	agent, capture := newAgent(t, factory)
+	sessionID := newSession(t, agent)
+
+	promptText(t, agent, sessionID, "первый вопрос")
+	promptText(t, agent, sessionID, "/compact")
+
+	if factory.driverCount() != 1 {
+		t.Fatalf("a new tab was opened with the handoff off: drivers=%d", factory.driverCount())
+	}
+	if driver.closed {
+		t.Fatal("the tab of the current thread was closed")
+	}
+	if driver.attachmentAt(2, "coddy-compacted-context.md") == nil {
+		t.Fatal("the compacted context was not attached to the continuation")
+	}
+	entry, ok := dialogues.Load(agent.config.DialoguesPath, sessionID)
+	if !ok || entry.URL != thread {
+		t.Fatalf("the binding moved to another thread: %+v (ok=%t)", entry, ok)
+	}
+	text := streamedText(t, capture)
+	if strings.Contains(text, "перенесено в новый диалог") {
+		t.Fatalf("a new thread was announced with the handoff off: %q", text)
+	}
+	if !strings.Contains(text, "Контекст сжат") {
+		t.Fatalf("the compaction was not announced: %q", text)
+	}
+}
+
+// The env switch turns the new-thread handoff on again.
+func TestHandoffNewThreadComesFromTheEnvironment(t *testing.T) {
+	t.Setenv("GOODDY_HANDOFF_NEW_THREAD", "1")
+	if !DefaultConfig().HandoffNewThread {
+		t.Fatal("GOODDY_HANDOFF_NEW_THREAD=1 did not turn the handoff on")
+	}
+	t.Setenv("GOODDY_HANDOFF_NEW_THREAD", "0")
+	if DefaultConfig().HandoffNewThread {
+		t.Fatal("GOODDY_HANDOFF_NEW_THREAD=0 did not turn the handoff off")
+	}
+	t.Setenv("GOODDY_HANDOFF_NEW_THREAD", "")
+	if DefaultConfig().HandoffNewThread {
+		t.Fatal("the handoff must be off by default")
 	}
 }
