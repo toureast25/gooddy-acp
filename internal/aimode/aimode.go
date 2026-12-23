@@ -45,7 +45,10 @@ type Config struct {
 	// SettleWindow is how long the answer text must stay unchanged while Google
 	// is not generating before it is taken as finished. Google pauses for many
 	// seconds before it streams a long code block, and a short window ended the
-	// answer on its first paragraph.
+	// answer on its first paragraph. A pause of half a minute in the middle of a
+	// code review cut the report to its first three lines, hence the minute and a
+	// half: the real end is marked by the page itself (Settled, «Ответ от режима
+	// ИИ готов»), which the probe showed appearing only with the last piece.
 	SettleWindow time.Duration
 	// AttachmentUpload picks the channel files go through: "browser" (the
 	// default) fills Google's own input through DevTools, "native" raises the
@@ -67,7 +70,7 @@ func DefaultConfig() Config {
 		TabLoadTimeout: 20 * time.Second,
 		InputTimeout:   30 * time.Second,
 		MaxPromptChars:   8192,
-		SettleWindow:     30 * time.Second,
+		SettleWindow:     90 * time.Second,
 		AttachmentUpload: "browser",
 		Selectors:        extract.DefaultSelectors(),
 	}
