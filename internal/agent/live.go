@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -67,7 +68,7 @@ func (f *LiveFactory) New(ctx context.Context) (Driver, error) {
 		_ = browser.Close()
 		return nil, err
 	}
-	return &liveDriver{browser: browser}, nil
+	return &liveDriver{browser: browser, factory: f}, nil
 }
 
 // Close ends the shared DevTools connection. Chrome itself stays running for
@@ -85,6 +86,11 @@ func (f *LiveFactory) Close() error {
 
 type liveDriver struct {
 	browser *aimode.Browser
+	factory *LiveFactory
+	// lastURL is the Google thread this driver last worked in. It is reopened
+	// after Chrome has to be restarted, so the turn continues the same dialogue.
+	mu      sync.Mutex
+	lastURL string
 }
 
 var _ DialogueOpener = (*LiveFactory)(nil)
@@ -94,7 +100,26 @@ var _ ThreadResumer = (*liveDriver)(nil)
 // ResumeThread opens the saved thread in this tab, so the next question
 // continues the conversation Google already has.
 func (d *liveDriver) ResumeThread(threadURL, marker string) (bool, error) {
-	return d.browser.ResumeThread(threadURL, marker)
+	restored, err := d.browser.ResumeThread(threadURL, marker)
+	if err == nil && restored {
+		d.rememberURL(threadURL)
+	}
+	return restored, err
+}
+
+func (d *liveDriver) rememberURL(url string) {
+	if !aimode.IsThreadURL(url) {
+		return
+	}
+	d.mu.Lock()
+	d.lastURL = url
+	d.mu.Unlock()
+}
+
+func (d *liveDriver) threadURL() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lastURL
 }
 
 // ReadThread reopens the saved thread in this tab and returns every turn of it.
@@ -207,12 +232,77 @@ func (f *LiveFactory) dropClient() {
 }
 
 func (d *liveDriver) Prompt(ctx context.Context, prompt string, attachments []aimode.Attachment, onChunk func(string)) (aimode.Result, error) {
+	answer, err := d.browser.AskAttachments(ctx, prompt, attachments, onChunk)
+	if err == nil {
+		d.rememberURL(answer.URL)
+		return answer, nil
+	}
+	// Chrome went away: the process was closed by the person or crashed, and
+	// every CDP call on that connection now fails with "An existing connection
+	// was forcibly closed by the remote host". The turn is retried once on a
+	// freshly launched Chrome, in the thread this driver last worked in.
+	if !isTransportError(err) || ctx.Err() != nil {
+		return answer, err
+	}
+	if reattachErr := d.reattach(ctx); reattachErr != nil {
+		return answer, err
+	}
+	if thread := d.threadURL(); thread != "" {
+		_, _ = d.browser.ResumeThread(thread, "")
+	}
 	return d.browser.AskAttachments(ctx, prompt, attachments, onChunk)
+}
+
+// reattach replaces the dead connection and tab with a fresh Chrome and a fresh
+// tab, keeping this driver usable for the rest of the turn.
+func (d *liveDriver) reattach(ctx context.Context) error {
+	if d.factory == nil {
+		return errors.New("no factory to relaunch Chrome from")
+	}
+	_ = d.browser.Close()
+	d.factory.dropClient()
+	fresh, err := d.factory.New(ctx)
+	if err != nil {
+		return err
+	}
+	other, ok := fresh.(*liveDriver)
+	if !ok {
+		return errors.New("the factory returned an unexpected driver")
+	}
+	d.browser = other.browser
+	return nil
+}
+
+// isTransportError reports whether an error came from the DevTools connection
+// itself rather than from Google's page: only then a new Chrome can help.
+func isTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := strings.ToLower(err.Error())
+	for _, phrase := range []string{
+		"wsasend", "wsarecv", "forcibly closed", "an existing connection",
+		"broken pipe", "connection reset", "cdp connection closed",
+		"use of closed network connection", "unexpected eof", "connection refused",
+		"actively refused", "no connection could be made",
+	} {
+		if strings.Contains(text, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 // Reset opens a fresh AI Mode page in this tab, which starts a new Google
 // thread: the follow-up rounds and the summarizer rely on it.
 func (d *liveDriver) Reset() error {
+	err := d.browser.Reset()
+	if err == nil || !isTransportError(err) {
+		return err
+	}
+	if reattachErr := d.reattach(context.Background()); reattachErr != nil {
+		return err
+	}
 	return d.browser.Reset()
 }
 
