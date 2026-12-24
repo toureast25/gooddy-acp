@@ -47,6 +47,7 @@ const (
 	permissionTimeout = 5 * time.Minute
 	maximumToolOutput = 60000
 	turnContext       = `(?is)<turn_context>.*?</turn_context>`
+	attachmentOnlyPrompt = "Кратко опиши содержимое приложенных файлов и изображений."
 	chunkMessage      = "session/update"
 )
 
@@ -967,9 +968,6 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 		return nil, err
 	}
 	text = strings.TrimSpace(turnContextPattern.ReplaceAllString(text, ""))
-	if text == "" {
-		return nil, acp.Errorf(-32602, "Prompt has no text")
-	}
 	// Coddy compacts a long conversation and resends the transcript as a plain
 	// user message. It travels as a file, as in the Node provider, so the real
 	// question stays the prompt and the transcript never eats the input limit.
@@ -980,6 +978,15 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 		}
 		handoff = history
 		text = message
+	}
+	// An image-only message has no text once the <coddy_session_assets> path
+	// list is turned into attachments. Google still needs a short instruction
+	// in the input field next to the files.
+	if text == "" && len(attachments) > 0 {
+		text = attachmentOnlyPrompt
+	}
+	if text == "" {
+		return nil, acp.Errorf(-32602, "Prompt has no text")
 	}
 	// A request longer than the input limit is not refused: the whole text goes
 	// as coddy-request.md and the field carries only a short pointer.

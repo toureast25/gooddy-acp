@@ -147,6 +147,42 @@ func TestLocalAttachmentPathSessionAssetsScope(t *testing.T) {
 	}
 }
 
+// A message with only an image, or only a <coddy_session_assets> path list,
+// must still reach Google instead of failing with "Prompt has no text".
+func TestAttachmentOnlyPromptGetsAnInstruction(t *testing.T) {
+	home := t.TempDir()
+	assets := filepath.Join(home, "sessions", "sess_one", "assets")
+	if err := os.MkdirAll(assets, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	png := []byte("\x89PNG\r\n\x1a\n\x00\x00")
+	path := filepath.Join(assets, "pasted-1.png")
+	if err := os.WriteFile(path, png, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	driver := &fakeDriver{answers: []string{"done", "done"}}
+	agent, _ := newAgent(t, &fakeFactory{driver: driver})
+	// Force the agent's home to the temp directory holding the asset.
+	agent.config.Home = home
+	id := newSession(t, agent)
+
+	cases := []any{
+		[]any{map[string]any{"type": "image", "data": base64.StdEncoding.EncodeToString(png), "mimeType": "image/png"}},
+		[]any{map[string]any{"type": "text", "text": "<coddy_session_assets>\n- " + path + "\n</coddy_session_assets>"}},
+	}
+	for index, prompt := range cases {
+		if _, err := agent.Request(context.Background(), "session/prompt", map[string]any{"sessionId": id, "prompt": prompt}); err != nil {
+			t.Fatalf("case %d: %v", index, err)
+		}
+		if got := driver.prompts[index]; !strings.Contains(got, attachmentOnlyPrompt) {
+			t.Fatalf("case %d prompt = %q", index, got)
+		}
+		if len(driver.attachments[index]) == 0 {
+			t.Fatalf("case %d carried no attachment", index)
+		}
+	}
+}
+
 // Coddy sometimes sends the same screenshot as an ACP image block and as a
 // <coddy_session_assets> path; Google must not receive it twice.
 func TestParsePromptDeduplicatesSessionAssetImage(t *testing.T) {
