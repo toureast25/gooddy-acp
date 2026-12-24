@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"os"
@@ -69,6 +70,151 @@ func names(attachments []aimode.Attachment) []string {
 		out = append(out, attachment.Name)
 	}
 	return out
+}
+
+// Coddy names uploaded screenshots in a <coddy_session_assets> text block with
+// absolute paths outside the workspace. Those files must become attachments
+// instead of a dead path in the prompt.
+func TestSessionAssetsBecomeAttachments(t *testing.T) {
+	driver := &fakeDriver{answers: []string{"done"}}
+	agent, _ := newAgent(t, &fakeFactory{driver: driver})
+	id := newSession(t, agent)
+	assets := filepath.Join(agent.config.Home, "sessions", "sess_example", "assets")
+	if err := os.MkdirAll(assets, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	png := []byte("\x89PNG\r\n\x1a\n\x00\x00")
+	imagePath := filepath.Join(assets, "pasted-1.png")
+	if err := os.WriteFile(imagePath, png, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(agent.config.Home, "sessions", "sess_example", "secret.txt")
+	if err := os.WriteFile(secret, []byte("must not attach"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	prompt := "что на скриншоте?\n\n<coddy_session_assets>Uploaded files saved to session assets (read-only). You can read or copy them:\n- " +
+		imagePath + "\n- " + secret + "\n</coddy_session_assets>"
+	if _, err := agent.Request(context.Background(), "session/prompt", map[string]any{"sessionId": id, "prompt": prompt}); err != nil {
+		t.Fatal(err)
+	}
+	if len(driver.prompts) != 1 {
+		t.Fatalf("prompts = %d", len(driver.prompts))
+	}
+	if strings.Contains(driver.prompts[0], imagePath) {
+		t.Fatalf("the prompt still carries the attached image path: %q", driver.prompts[0])
+	}
+	if !strings.Contains(driver.prompts[0], secret) {
+		t.Fatalf("the unreadable path should stay in the prompt: %q", driver.prompts[0])
+	}
+	found := findAttachment(driver.attachments[0], "pasted-1.png")
+	if found == nil || !bytes.Equal(found.Data, png) {
+		t.Fatalf("the session screenshot did not arrive: %v", names(driver.attachments[0]))
+	}
+	for _, attachment := range driver.attachments[0] {
+		if attachment.Name == "secret.txt" {
+			t.Fatalf("a file outside assets was attached: %v", names(driver.attachments[0]))
+		}
+	}
+}
+
+// Session assets are read-only and tightly scoped: only a file directly under
+// <home>/sessions/<id>/assets is accepted, never other session files or paths
+// that escape through ".." or a symlink.
+func TestLocalAttachmentPathSessionAssetsScope(t *testing.T) {
+	home := t.TempDir()
+	cwd := t.TempDir()
+	assets := filepath.Join(home, "sessions", "sess_one", "assets")
+	nested := filepath.Join(assets, "nested")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	good := filepath.Join(assets, "pasted-1.png")
+	secret := filepath.Join(home, "sessions", "sess_one", "secret.txt")
+	insideNested := filepath.Join(nested, "pasted-2.png")
+	for _, path := range []string{good, secret, insideNested} {
+		if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if resolved, err := localAttachmentPath(good, cwd, home); err != nil || resolved != good {
+		t.Fatalf("valid asset = %q, %v", resolved, err)
+	}
+	for _, path := range []string{secret, insideNested, filepath.Join(assets, "..", "secret.txt")} {
+		if _, err := localAttachmentPath(path, cwd, home); err == nil {
+			t.Fatalf("path outside assets was accepted: %s", path)
+		}
+	}
+}
+
+// Coddy sometimes sends the same screenshot as an ACP image block and as a
+// <coddy_session_assets> path; Google must not receive it twice.
+func TestParsePromptDeduplicatesSessionAssetImage(t *testing.T) {
+	home := t.TempDir()
+	cwd := t.TempDir()
+	assets := filepath.Join(home, "sessions", "sess_one", "assets")
+	if err := os.MkdirAll(assets, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	png := []byte("\x89PNG\r\n\x1a\n\x00\x00")
+	path := filepath.Join(assets, "pasted-1.png")
+	if err := os.WriteFile(path, png, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, attachments, err := parsePrompt([]any{
+		map[string]any{"type": "image", "data": base64.StdEncoding.EncodeToString(png), "mimeType": "image/png"},
+		map[string]any{"type": "text", "text": "<coddy_session_assets>\n- " + path + "\n</coddy_session_assets>"},
+	}, cwd, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(attachments) != 1 {
+		t.Fatalf("attachments = %v, want one image", names(attachments))
+	}
+}
+
+// A tool round starts a fresh Google thread, so the user's image must be
+// uploaded again instead of vanishing after the first round.
+func TestToolRoundKeepsTheImage(t *testing.T) {
+	cwd := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cwd, "note.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	driver := &fakeDriver{answers: []string{
+		"```gooddy-tools\n{\"tool\":\"read\",\"arguments\":{\"path\":\"note.txt\"}}\n```",
+		"done",
+	}}
+	agent, _ := newAgent(t, &fakeFactory{driver: driver})
+	id := newSessionAt(t, agent, cwd)
+	s := agent.findSession(id)
+	s.mu.Lock()
+	s.grants[grantKey(tools.Call{ID: "read", Arguments: map[string]any{"path": "note.txt"}})] = true
+	s.mu.Unlock()
+	image := base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\n\x00\x00"))
+
+	if _, err := agent.Request(context.Background(), "session/prompt", map[string]any{
+		"sessionId": id,
+		"prompt": []any{
+			map[string]any{"type": "text", "text": "read it and look at the picture"},
+			map[string]any{"type": "image", "data": image, "mimeType": "image/png"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(driver.attachments) != 2 {
+		t.Fatalf("rounds = %d, want 2", len(driver.attachments))
+	}
+	for round, attachments := range driver.attachments {
+		found := false
+		for _, attachment := range attachments {
+			if strings.HasSuffix(attachment.Name, ".png") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("round %d lost the image: %v", round, names(attachments))
+		}
+	}
 }
 
 func TestPromptExecutesAToolAndFeedsResultsBack(t *testing.T) {

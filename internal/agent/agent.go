@@ -962,7 +962,7 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 	if s == nil {
 		return nil, acp.Errorf(-32002, "Unknown session")
 	}
-	text, attachments, err := parsePrompt(raw, s.cwd)
+	text, attachments, err := parsePrompt(raw, s.cwd, a.config.Home)
 	if err != nil {
 		return nil, err
 	}
@@ -1123,9 +1123,10 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 	for round := 0; round < a.config.MaxToolRounds; round++ {
 		filter := &tools.ToolBlockFilter{}
 		roundAttachments := make([]aimode.Attachment, 0, len(attachments)+len(pack.attachments)+1)
-		if round == 0 {
-			roundAttachments = append(roundAttachments, attachments...)
-		}
+		// Each tool round starts in a fresh Google thread (Reset), so the
+		// user's images and files must travel again — otherwise the follow-up
+		// round has no picture at all and Google asks to attach it.
+		roundAttachments = append(roundAttachments, attachments...)
 		var updates []aimode.Attachment
 		for _, item := range pack.attachments {
 			if pack.fingerprints[item.Name] != applied[item.Name] {
@@ -1134,6 +1135,9 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 		}
 		roundAttachments = append(roundAttachments, updates...)
 		var turnPrompt string
+		// question is what the follow-up prompt calls the user's task: the
+		// retry that drops the attachments rebuilds the prompt around it.
+		question := text
 		s.mu.Lock()
 		history := append([]map[string]any{}, s.history...)
 		s.mu.Unlock()
@@ -1169,7 +1173,6 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 			// The whole task travels in the request document on every round, so
 			// a long request is referenced by the same pointer instead of being
 			// pasted into the input field again.
-			question := text
 			if over {
 				question = pointerPrompt
 			}
@@ -1217,7 +1220,7 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 				// Dropping the files is the last resort, and it must not pass
 				// silently: Google answers about a picture it cannot see, and the
 				// person has to know the attachment never arrived.
-				if round == 0 && len(attemptAttachments) > 0 && !attachmentsDropped {
+				if len(attemptAttachments) > 0 && !attachmentsDropped {
 					attachmentsDropped = true
 					emit("\n\n⚠️ Вложения не прикрепились к запросу — Google отвечает без них.\n\n")
 				}
@@ -1225,8 +1228,15 @@ func (a *Agent) runPrompt(ctx context.Context, s *session, raw any) (any, error)
 				if over {
 					// Without the file the pointer would promise an attachment
 					// that is not there: send the request text instead, cut to
-					// the limit and marked as cut.
+					// the limit and marked as cut. On a tool round this also
+					// puts the results inline instead of in the lost file.
 					attemptPrompt = inlineFallbackPrompt(promptSet, text, limit, round, pending)
+				} else if round > 0 && len(pending) > 0 {
+					// The results travelled as a file and that file is gone: a
+					// prompt still promising «результаты во вложенном файле» left
+					// Google with nothing, and it answered «файл не прикрепился».
+					// The retry carries the results inline instead.
+					attemptPrompt = followUpResultsInlinePrompt(promptSet, question, pending, limit)
 				}
 			}
 			answer, promptErr = driver.Prompt(runCtx, attemptPrompt, attemptAttachments, func(delta string) {

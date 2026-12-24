@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -24,17 +25,24 @@ import (
 
 const maximumAttachmentBytes = 32 * 1024 * 1024
 
+// Coddy lists uploaded files in a text block instead of ACP image/resource
+// blocks: <coddy_session_assets> names read-only files under
+// <CODDY_HOME>/sessions/<id>/assets. The paths are turned into real attachments
+// so Google actually receives the screenshot instead of a path it cannot open.
+var sessionAssetsPattern = regexp.MustCompile(`(?s)<coddy_session_assets>(.*?)</coddy_session_assets>`)
+
 // parsePrompt turns the ACP prompt blocks into text and files. Ported from
 // parsePrompt in src/attachments.js; local files must stay inside the
-// workspace.
-func parsePrompt(raw any, cwd string) (string, []aimode.Attachment, error) {
+// workspace or inside Coddy's session assets.
+func parsePrompt(raw any, cwd, home string) (string, []aimode.Attachment, error) {
 	blocks, ok := raw.([]any)
 	if !ok {
+		var attachments []aimode.Attachment
 		switch value := raw.(type) {
 		case string:
-			return value, nil, nil
+			return extractTextAssets(value, cwd, home, &attachments), attachments, nil
 		case map[string]any:
-			return jsonx.String(value["text"]), nil, nil
+			return extractTextAssets(jsonx.String(value["text"]), cwd, home, &attachments), attachments, nil
 		case nil:
 			return "", nil, nil
 		default:
@@ -51,7 +59,9 @@ func parsePrompt(raw any, cwd string) (string, []aimode.Attachment, error) {
 		switch jsonx.String(block["type"]) {
 		case "text":
 			if text := jsonx.String(block["text"]); text != "" {
-				texts = append(texts, text)
+				if cleaned := strings.TrimSpace(extractTextAssets(text, cwd, home, &attachments)); cleaned != "" {
+					texts = append(texts, cleaned)
+				}
 			}
 		case "image":
 			attachment, err := decodeImage(block, len(attachments))
@@ -79,7 +89,7 @@ func parsePrompt(raw any, cwd string) (string, []aimode.Attachment, error) {
 				continue
 			}
 			if uri := jsonx.String(resource["uri"]); uri != "" {
-				file, err := localAttachmentPath(uri, cwd)
+				file, err := localAttachmentPath(uri, cwd, home)
 				if err != nil {
 					return "", nil, err
 				}
@@ -95,7 +105,7 @@ func parsePrompt(raw any, cwd string) (string, []aimode.Attachment, error) {
 				continue
 			}
 			if isLocalURI(uri) {
-				file, err := localAttachmentPath(uri, cwd)
+				file, err := localAttachmentPath(uri, cwd, home)
 				if err != nil {
 					return "", nil, err
 				}
@@ -172,7 +182,12 @@ func isDriveLetter(value byte) bool {
 	return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z')
 }
 
-func localAttachmentPath(uri, cwd string) (string, error) {
+// localAttachmentPath resolves a file reference to an existing regular file.
+// Besides the session workspace, files directly inside Coddy's read-only
+// session assets (<CODDY_HOME>/sessions/<id>/assets/<file>) are allowed: Coddy
+// names screenshots there in a <coddy_session_assets> text block instead of an
+// ACP image block.
+func localAttachmentPath(uri, cwd, home string) (string, error) {
 	value := uri
 	if strings.HasPrefix(strings.ToLower(value), "file:") {
 		parsed, err := url.Parse(value)
@@ -196,15 +211,20 @@ func localAttachmentPath(uri, cwd string) (string, error) {
 		target = filepath.Join(root, target)
 	}
 	target = filepath.Clean(target)
-	if !inside(root, target) {
-		return "", errors.New("Attachment path is outside the session workspace: " + uri)
+	inWorkspace := inside(root, target)
+	inAssets := !inWorkspace && isSessionAssetPath(home, target)
+	if !inWorkspace && !inAssets {
+		return "", errors.New("Attachment path is outside the session workspace and session assets: " + uri)
 	}
 	real, err := filepath.EvalSymlinks(target)
 	if err != nil {
 		return "", err
 	}
-	if !inside(root, real) {
+	if inWorkspace && !inside(root, real) {
 		return "", errors.New("Attachment resolves outside the session workspace: " + uri)
+	}
+	if inAssets && !isSessionAssetPath(home, real) {
+		return "", errors.New("Attachment resolves outside the session assets: " + uri)
 	}
 	info, err := os.Stat(real)
 	if err != nil {
@@ -217,6 +237,91 @@ func localAttachmentPath(uri, cwd string) (string, error) {
 		return "", errors.New("Attachment exceeds the 32 MiB browser transfer limit: " + uri)
 	}
 	return real, nil
+}
+
+// isSessionAssetPath accepts only <CODDY_HOME>/sessions/<id>/assets/<file>:
+// no nested directories, no "..", and no other file under CODDY_HOME.
+func isSessionAssetPath(home, target string) bool {
+	if strings.TrimSpace(home) == "" {
+		return false
+	}
+	sessions := filepath.Join(home, "sessions")
+	if resolved, err := filepath.EvalSymlinks(sessions); err == nil {
+		sessions = resolved
+	} else if abs, err := filepath.Abs(sessions); err == nil {
+		sessions = abs
+	}
+	relative, err := filepath.Rel(sessions, target)
+	if err != nil || relative == "" || filepath.IsAbs(relative) {
+		return false
+	}
+	parts := strings.Split(relative, string(filepath.Separator))
+	if len(parts) != 3 || parts[1] != "assets" {
+		return false
+	}
+	for _, part := range []string{parts[0], parts[2]} {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// extractTextAssets replaces <coddy_session_assets> path lists with the actual
+// files, deduplicated against attachments already collected from ACP blocks.
+func extractTextAssets(text, cwd, home string, attachments *[]aimode.Attachment) string {
+	return sessionAssetsPattern.ReplaceAllStringFunc(text, func(block string) string {
+		body := block[len("<coddy_session_assets>") : len(block)-len("</coddy_session_assets>")]
+		missing, found := extractSessionAssets(body, cwd, home)
+		for _, attachment := range found {
+			if !hasAttachmentBytes(*attachments, attachment.Data) {
+				*attachments = append(*attachments, attachment)
+			}
+		}
+		if missing == "" {
+			return ""
+		}
+		return "<coddy_session_assets>" + missing + "</coddy_session_assets>"
+	})
+}
+
+// extractSessionAssets reads the files named in a <coddy_session_assets>
+// block. Paths that cannot be read stay in the text so the answer never
+// pretends they were attached.
+func extractSessionAssets(body, cwd, home string) (string, []aimode.Attachment) {
+	var attachments []aimode.Attachment
+	var missing []string
+	for _, line := range strings.Split(body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "- ") && !strings.HasPrefix(trimmed, "* ") {
+			continue
+		}
+		path := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(trimmed, "- "), "* "))
+		path = strings.Trim(path, "`<>\"'")
+		if path == "" || !isLocalURI(path) {
+			continue
+		}
+		file, err := localAttachmentPath(path, cwd, home)
+		if err == nil {
+			var data []byte
+			data, err = os.ReadFile(file)
+			if err == nil {
+				attachments = append(attachments, aimode.Attachment{Name: filepath.Base(file), Data: data})
+				continue
+			}
+		}
+		missing = append(missing, line)
+	}
+	return strings.Join(missing, "\n"), attachments
+}
+
+func hasAttachmentBytes(attachments []aimode.Attachment, data []byte) bool {
+	for _, existing := range attachments {
+		if len(existing.Data) == len(data) && bytes.Equal(existing.Data, data) {
+			return true
+		}
+	}
+	return false
 }
 
 func inside(root, target string) bool {

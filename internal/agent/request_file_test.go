@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"gooddy-acp/internal/jsonx"
+	"gooddy-acp/internal/prompts"
 	"gooddy-acp/internal/tools"
 )
 
@@ -141,5 +142,19 @@ func TestSpillHelpers(t *testing.T) {
 	}
 	if utf8.RuneCountInString(pointerPrompt) > 400 {
 		t.Fatalf("the pointer must stay short: %d characters", utf8.RuneCountInString(pointerPrompt))
+	}
+}
+
+func TestFollowUpResultsInlinePromptFitsAndMarksTheCut(t *testing.T) {
+	pending := []tools.CallResult{{Call: tools.Call{ID: "read"}, Text: strings.Repeat("результат чтения ", 300)}}
+	retry := followUpResultsInlinePrompt(prompts.Default(), "вопрос", pending, 1200)
+	if utf8.RuneCountInString(retry) > 1200 {
+		t.Fatalf("the retry prompt is %d characters", utf8.RuneCountInString(retry))
+	}
+	if !strings.Contains(retry, "вопрос") || !strings.Contains(retry, "- read:") {
+		t.Fatalf("the retry lost the question or the results: %q", retry)
+	}
+	if !strings.Contains(retry, "вложенный файл результатов не прикрепился") {
+		t.Fatalf("the retry does not explain the missing attachment: %q", retry)
 	}
 }

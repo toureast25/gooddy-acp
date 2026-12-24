@@ -34,6 +34,11 @@ const pointerPromptInline = "Запрос длиннее лимита ввода
 const inlineOverflowNote = "\n\n[…текст запроса обрезан по лимиту Google AI Mode %d символов; " +
 	"продолжение потеряно — попросите пользователя приложить запрос файлом.]"
 
+// inlineResultsOverflowNote is appended when a tool round repeats without its
+// results attachment: Google never sees the file, so the cut is spelled out.
+const inlineResultsOverflowNote = "\n\n[…результаты инструментов приведены обрезанно по лимиту Google AI Mode " +
+	"%d символов; вложенный файл результатов не прикрепился.]"
+
 // roundDigest keeps what the model wrote in the earlier rounds of this turn so
 // the next round, which starts on a clean page, still sees its own code and
 // decisions.
@@ -126,4 +131,24 @@ func inlineFallbackPrompt(promptSet prompts.Set, text string, limit int, round i
 		return rendered
 	}
 	return pointerPromptInline + "\n\n" + cutRunes(rendered, limit-runeLen(note)-runeLen(pointerPromptInline)-2) + note
+}
+
+// followUpResultsInlinePrompt repeats a tool round after its attachments were
+// dropped: the results travel inline instead of in the file Google never took,
+// cut to the input limit so the retry itself is not refused.
+func followUpResultsInlinePrompt(promptSet prompts.Set, question string, pending []tools.CallResult, limit int) string {
+	if limit <= 0 {
+		return followUpPromptWithResults(promptSet, question, inlineResults(pending, 0))
+	}
+	note := fmt.Sprintf(inlineResultsOverflowNote, limit)
+	overhead := runeLen(followUpPromptWithResults(promptSet, question, ""))
+	budget := limit - overhead - runeLen(note) - 2
+	if budget < 0 {
+		budget = 0
+	}
+	rendered := followUpPromptWithResults(promptSet, question, inlineResults(pending, budget))
+	if runeLen(rendered)+runeLen(note) <= limit {
+		return rendered + note
+	}
+	return cutRunes(rendered, limit-runeLen(note)-2) + note
 }

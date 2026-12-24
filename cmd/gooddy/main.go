@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gooddy-acp/internal/acp"
@@ -70,11 +71,24 @@ func main() {
 func runACP() {
 	browserConfig := aimode.DefaultConfig()
 	agentConfig := agent.DefaultConfig()
-	// GOODDY_DEBUG sends the wait diagnostics to stderr, the one channel the
-	// protocol never reads: "answer ready: settled=… unchanged=… chars=…" is
-	// what tells an early finish from a real one.
+	// GOODDY_DEBUG sends the wait and upload diagnostics to stderr, the one
+	// channel the protocol never reads, and to <coddy-home>/gooddy/debug.log:
+	// "answer ready: settled=… unchanged=… chars=…" tells an early finish from a
+	// real one, and "upload: …" tells which attachment channel failed.
 	if debugLogEnabled() {
-		logf := func(line string) { fmt.Fprintln(os.Stderr, "gooddy:", line) }
+		var mu sync.Mutex
+		file := debugLogFile()
+		if file != nil {
+			defer file.Close()
+		}
+		logf := func(line string) {
+			mu.Lock()
+			defer mu.Unlock()
+			fmt.Fprintln(os.Stderr, "gooddy:", line)
+			if file != nil {
+				fmt.Fprintf(file, "%s gooddy: %s\n", time.Now().UTC().Format(time.RFC3339), line)
+			}
+		}
 		browserConfig.Log = logf
 		agentConfig.Log = logf
 	}
@@ -117,6 +131,24 @@ func debugLogEnabled() bool {
 		return false
 	}
 	return true
+}
+
+// debugLogFile opens the persistent debug log beside the other provider data.
+// Coddy does not keep the spawned provider's stderr, so without this file the
+// upload stages are lost as soon as the process exits.
+func debugLogFile() *os.File {
+	path := strings.TrimSpace(os.Getenv("GOODDY_DEBUG_LOG"))
+	if path == "" {
+		path = filepath.Join(chrome.Home(), "gooddy", "debug.log")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil
+	}
+	return file
 }
 
 func runExtract(args []string) {
